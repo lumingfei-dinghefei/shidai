@@ -1,0 +1,86 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+}
+
+/* 拾袋：白底黑粗边卡片 + 可自定义主题色（默认清爽蓝）。
+   --theme* / --bg / --dim / --border 由所选主色在运行时生成（见 App.tsx
+   deriveTheme），这里是默认蓝色的首屏值。Light only. */
+:root {
+  color-scheme: light;
+  --bg: #edf4fb;
+  --surface: #ffffff;
+  --text: #111111;
+  --dim: #455c73;
+  --border: #d3e2f1;
+  --ink: #111111;
+  --theme: #a3d2f7;
+  --theme-soft: #e0effc;
+  --theme-deep: #1a6cb3;
+  --accent: #1a6cb3;
+  --on-accent: #ffffff;
+  --danger: #d93025;
+  --success: #1a9e54;
+  --radius: 20px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+body {
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  background: var(--bg);
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.25rem;
+  }
+}
+
+/* 主题色滑杆：彩虹/渐变轨道 + 大圆钮，手机上好拖 */
+input.theme-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 2.25rem;
+  border: 2px solid var(--ink);
+  border-radius: 999px;
+  outline: none;
+}
+input.theme-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: 3px solid var(--ink);
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.3);
+  cursor: pointer;
+}
+input.theme-range::-moz-range-thumb {
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 3px solid var(--ink);
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.3);
+  cursor: pointer;
+}

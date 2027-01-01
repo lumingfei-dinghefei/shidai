@@ -1,0 +1,360 @@
+// 应用版数据层：空间版这里是服务端 actions 的 RPC 客户端；
+// 应用版界面 1:1 搬运，接口形状保持一致，实现换成本地解析器 JS
+// （assets/js/parsers-*.js，挂 window.ShiDaiParsers）+ Android 桥 +
+// localStorage 持久化。影视相关接口（选集/聚合/自定义源）已按用户要求删除。
+import { httpViaBridge, registerHeaders } from "./bridge";
+
+export type MediaFormat = {
+  id: string;
+  label: string;
+  kind: "av" | "video" | "audio";
+  url: string;
+  ext: string;
+  width: number;
+  height: number;
+  bitrate: number;
+  size: number;
+  codec: string;
+  protocol: "https" | "m3u8";
+  note: string;
+};
+
+export type ParseResult = {
+  ok: boolean;
+  platform: string;
+  kind: "video" | "images" | "audio" | "unknown";
+  sourceUrl: string;
+  finalUrl: string;
+  title: string;
+  desc: string;
+  author: string;
+  cover: string;
+  videoUrl: string;
+  images: string[];
+  musicTitle: string;
+  musicUrl: string;
+  stats: {
+    like: number | null;
+    comment: number | null;
+    collect: number | null;
+    share: number | null;
+    recommend: number | null;
+  };
+  publishedAt: string;
+  location: string;
+  note: string;
+  embedUrl: string;
+  seriesTitle: string;
+  totalEpisodes: number;
+  episodes: never[];
+  formats: MediaFormat[];
+  error: string;
+};
+
+export type HistoryItem = {
+  id: number;
+  url: string;
+  platform: string;
+  ok: boolean;
+  title: string;
+  author: string;
+  cover: string;
+  error: string;
+  createdAt: string;
+  result: ParseResult;
+};
+
+export type Settings = {
+  wifiOnly: boolean;
+  autoUpdate: boolean;
+  anonStats: boolean;
+  themeColor: string;
+};
+
+const DEFAULT_SETTINGS: Settings = {
+  wifiOnly: false,
+  autoUpdate: true,
+  anonStats: false,
+  themeColor: "#1f7ad1",
+};
+
+function emptyResult(platform: string, url: string): ParseResult {
+  return {
+    ok: false, platform, kind: "unknown", sourceUrl: url, finalUrl: url,
+    title: "", desc: "", author: "", cover: "", videoUrl: "", images: [],
+    musicTitle: "", musicUrl: "",
+    stats: { like: null, comment: null, collect: null, share: null, recommend: null },
+    publishedAt: "", location: "", note: "", embedUrl: "",
+    seriesTitle: "", totalEpisodes: 0, episodes: [], formats: [], error: "",
+  };
+}
+
+/* ---------- 本地存储（历史/统计/设置），兼容旧版应用的键 ---------- */
+function lsGet<T>(key: string, def: T): T {
+  try {
+    const v = localStorage.getItem(key);
+    return v == null ? def : (JSON.parse(v) as T);
+  } catch {
+    return def;
+  }
+}
+function lsSet(key: string, val: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {
+    /* 存储满时静默，界面不崩 */
+  }
+}
+
+type StoredStats = { total: number; today: number; day: string };
+function loadStatsRaw(): StoredStats {
+  const s = lsGet<Partial<StoredStats> | null>("shidai2.stats", null);
+  if (s) return { total: s.total ?? 0, today: s.today ?? 0, day: s.day ?? "" };
+  const old = lsGet<{ ok?: number; today?: number; day?: string }>("shidai.stats", {});
+  return { total: old.ok ?? 0, today: old.today ?? 0, day: old.day ?? "" };
+}
+function publicStats(s: StoredStats) {
+  const todayKey = new Date().toISOString().slice(0, 10);
+  return { total: s.total, today: s.day === todayKey ? s.today : 0 };
+}
+function bumpStats() {
+  const s = loadStatsRaw();
+  const todayKey = new Date().toISOString().slice(0, 10);
+  if (s.day !== todayKey) {
+    s.day = todayKey;
+    s.today = 0;
+  }
+  s.total += 1;
+  s.today += 1;
+  lsSet("shidai2.stats", s);
+  return publicStats(s);
+}
+
+function loadSettings(): Settings {
+  const s = lsGet<Partial<Settings> | null>("shidai2.settings", null);
+  if (s) {
+    const merged = { ...DEFAULT_SETTINGS, ...s };
+    if (!/^#[0-9a-fA-F]{6}$/.test(merged.themeColor)) merged.themeColor = DEFAULT_SETTINGS.themeColor;
+    return merged;
+  }
+  const old = lsGet<{ onlyWifi?: boolean }>("shidai.settings", {});
+  return { ...DEFAULT_SETTINGS, wifiOnly: !!old.onlyWifi };
+}
+
+/* 旧版应用/本地解析器结果形状 -> 空间版形状 */
+type OldResult = {
+  platform?: string; type?: string; title?: string; author?: string; desc?: string;
+  cover?: string; publishedAt?: string; location?: string; musicTitle?: string;
+  stats?: { likes?: number; comments?: number; shares?: number; collects?: number; recommends?: number | null };
+  videos?: Array<{ url: string; label?: string; quality?: string | number; size?: number; mime?: string }>;
+  images?: string[];
+  audio?: { url: string; title?: string; author?: string } | null;
+  sourceUrl?: string; note?: string;
+};
+/** 发布时间格式化成空间版样子：2027-01-01 09:40:00（手机本地时区）。
+ * 本地解析器给的是 ISO（2027-01-01T01:40:00.000Z），不能原样上屏；
+ * 历史里已存的旧 ISO 也在这里统一修。已是格式化文本的原样保留。 */
+export function fmtPublishedAt(v: string): string {
+  if (!v) return "";
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(v)) return v;
+  const t = Date.parse(v);
+  if (Number.isNaN(t)) return v;
+  const d = new Date(t);
+  const p = (x: number) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function convertOldResult(old: OldResult, url: string): ParseResult {
+  const r = emptyResult(old.platform || "链接", old.sourceUrl || url);
+  r.title = old.title ?? "";
+  r.desc = old.desc ?? "";
+  r.author = old.author ?? "";
+  r.cover = old.cover ?? "";
+  r.publishedAt = fmtPublishedAt(old.publishedAt ?? "");
+  r.location = old.location ?? "";
+  r.images = old.images ?? [];
+  r.videoUrl = old.videos?.[0]?.url ?? "";
+  r.formats = (old.videos ?? []).map((v, i) => {
+    const height =
+      typeof v.quality === "number" ? v.quality
+      : Number(String(v.quality ?? v.label ?? "").match(/(\d{3,4})p/)?.[1] ?? 0);
+    return {
+      id: `v${i}`, label: v.label || (v.quality ? `${v.quality}` : `线路${i + 1}`), kind: "av" as const,
+      url: v.url, ext: /\.m3u8(\?|$)/i.test(v.url) ? "m3u8" : "mp4",
+      width: 0, height, bitrate: 0, size: v.size ?? 0, codec: "",
+      protocol: /\.m3u8(\?|$)/i.test(v.url) ? ("m3u8" as const) : ("https" as const), note: "",
+    };
+  });
+  if (old.audio?.url) {
+    r.musicUrl = old.audio.url;
+    r.musicTitle = old.musicTitle ||
+      [old.audio.author ? `@${old.audio.author}` : "", old.audio.title ?? ""]
+        .filter(Boolean).join(" ");
+  } else if (old.musicTitle) {
+    // 没拿到音乐直链也保留歌名，详情页如实显示「平台没公开直链」
+    r.musicTitle = old.musicTitle;
+  }
+  r.stats = {
+    like: old.stats?.likes ?? null, comment: old.stats?.comments ?? null,
+    collect: old.stats?.collects ?? null, share: old.stats?.shares ?? null,
+    recommend: old.stats?.recommends ?? null,
+  };
+  r.kind = r.videoUrl ? "video" : r.images.length ? "images" : r.musicUrl ? "audio" : "unknown";
+  r.ok = r.kind !== "unknown";
+  r.note = old.note ?? "";
+  return r;
+}
+
+function loadHistory(): HistoryItem[] {
+  const items = lsGet<HistoryItem[] | null>("shidai2.history", null);
+  if (items) {
+    // 旧版存的历史发布时间是原始 ISO，读出来统一格式化
+    items.forEach((h) => {
+      if (h.result) h.result.publishedAt = fmtPublishedAt(h.result.publishedAt ?? "");
+    });
+    return items;
+  }
+  const old = lsGet<Array<{ id: string; at: number; url: string; result: OldResult }>>(
+    "shidai.history", [],
+  );
+  const converted = old.map((h, i) => {
+    const result = convertOldResult(h.result ?? {}, h.url);
+    return {
+      id: Number(h.id) || Date.now() - i,
+      url: h.url, platform: result.platform, ok: result.ok,
+      title: result.title, author: result.author, cover: result.cover,
+      error: result.error, createdAt: new Date(h.at || Date.now()).toISOString(), result,
+    };
+  });
+  if (converted.length) lsSet("shidai2.history", converted);
+  return converted;
+}
+function saveHistory(items: HistoryItem[]) {
+  lsSet("shidai2.history", items.slice(0, 200));
+}
+
+/* ---------- 本地解析器接入 ---------- */
+type LocalResult = OldResult & {
+  headers?: Record<string, string> | null;
+  videos?: Array<{ url: string; label?: string; quality?: string; headers?: Record<string, string> }>;
+  audio?: { url: string; title?: string; author?: string; headers?: Record<string, string> } | null;
+};
+type ParsersRoot = {
+  parseUrl?: (url: string, ctx: unknown) => Promise<LocalResult>;
+  core?: { parseUrl?: (url: string, ctx: unknown) => Promise<LocalResult> };
+};
+function parsersRoot(): ParsersRoot | null {
+  return (window as unknown as { ShiDaiParsers?: ParsersRoot }).ShiDaiParsers ?? null;
+}
+
+const FILM_HOSTS = ["iqiyi.com", "v.qq.com", "youku.com", "mgtv.com", "tv.sohu.com"];
+function isFilmUrl(url: string): boolean {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return FILM_HOSTS.some((f) => h === f || h.endsWith(`.${f}`));
+  } catch {
+    return false;
+  }
+}
+
+const cancelledJobs = new Set<string>();
+
+async function parseLocal(url: string): Promise<ParseResult> {
+  if (isFilmUrl(url)) {
+    const r = emptyResult("影视", url);
+    r.title = "影视链接";
+    r.error =
+      "这是影视剧集链接（爱奇艺/腾讯视频/优酷/芒果TV/搜狐），应用版拾袋不解析影视，请用空间版拾袋打开。";
+    return r;
+  }
+  const root = parsersRoot();
+  const fn = root?.parseUrl ?? root?.core?.parseUrl;
+  if (!fn) {
+    const r = emptyResult("链接", url);
+    r.error = "解析器没加载上，重启应用再试。";
+    return r;
+  }
+  const ctx = {
+    url,
+    http: {
+      get: (u: string, h?: Record<string, string>) => httpViaBridge("get", u, h),
+      head: (u: string, h?: Record<string, string>) => httpViaBridge("head", u, h),
+    },
+    log: () => undefined,
+    signal: { cancelled: false },
+  };
+  try {
+    const local = await fn(url, ctx);
+    const r = convertOldResult(local, url);
+    registerHeaders(r.videoUrl, (local.videos?.[0] as { headers?: Record<string, string> } | undefined)?.headers ?? local.headers);
+    (local.videos ?? []).forEach((v) => registerHeaders(v.url, (v as { headers?: Record<string, string> }).headers ?? local.headers));
+    r.images.forEach((src) => registerHeaders(src, local.headers));
+    if (local.audio?.url) registerHeaders(local.audio.url, local.audio.headers ?? local.headers);
+    if (r.cover) registerHeaders(r.cover, local.headers);
+    if (!r.ok && !r.error) r.error = "没拿到可下载直链，可能被平台拦截或直链探活没通过。";
+    return r;
+  } catch (e) {
+    const r = emptyResult("链接", url);
+    try {
+      r.platform = new URL(url).hostname.replace(/^www\./, "");
+    } catch {
+      /* keep */
+    }
+    r.error = e instanceof Error ? e.message : String(e);
+    return r;
+  }
+}
+
+export const api = {
+  async parseOne(args: { url: string; jobId?: string }) {
+    const result = await parseLocal(args.url);
+    if (args.jobId && cancelledJobs.has(args.jobId)) {
+      cancelledJobs.delete(args.jobId);
+      return { result, historyId: 0, stats: publicStats(loadStatsRaw()) };
+    }
+    const items = loadHistory();
+    const id = Date.now();
+    items.unshift({
+      id, url: args.url, platform: result.platform, ok: result.ok,
+      title: result.title.slice(0, 300), author: result.author.slice(0, 120),
+      cover: result.cover, error: result.error,
+      createdAt: new Date().toISOString(), result,
+    });
+    saveHistory(items);
+    return { result, historyId: id, stats: bumpStats() };
+  },
+  async cancelParse(args: { jobIds: string[] }) {
+    args.jobIds.forEach((id) => cancelledJobs.add(id));
+    return { ok: true, cancelled: args.jobIds.length };
+  },
+  async listHistory(args: { limit: number }) {
+    return { items: loadHistory().slice(0, args.limit || 60) };
+  },
+  async deleteHistory(args: { id: number }) {
+    saveHistory(loadHistory().filter((h) => h.id !== args.id));
+    return { ok: true };
+  },
+  async clearHistory(_args?: Record<string, never>) {
+    saveHistory([]);
+    return { ok: true };
+  },
+  async getState(_args?: Record<string, never>) {
+    return { stats: publicStats(loadStatsRaw()), settings: loadSettings() };
+  },
+  async updateSettings(args: Settings) {
+    lsSet("shidai2.settings", args);
+    return { settings: args };
+  },
+  async clearAllData(_args?: Record<string, never>) {
+    saveHistory([]);
+    lsSet("shidai2.stats", { total: 0, today: 0, day: "" });
+    lsSet("shidai2.settings", DEFAULT_SETTINGS);
+    return { ok: true };
+  },
+};
+
+export type ApiResponse<T, K extends keyof T> = T[K] extends (
+  ...a: never[]
+) => Promise<infer R>
+  ? R
+  : never;

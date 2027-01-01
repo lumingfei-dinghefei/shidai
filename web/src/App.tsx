@@ -1,0 +1,3298 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Bell,
+  BatteryCharging,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clipboard,
+  Copy,
+  Download,
+  Film,
+  Play,
+  Home,
+  Image as ImageIcon,
+  Layers,
+  Music,
+  Palette,
+  RefreshCw,
+  Settings as SettingsIcon,
+  ShieldCheck,
+  Trash2,
+  Wifi,
+  Wrench,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import Hls from "hls.js";
+import { api, type ApiResponse } from "./api";
+import { Android, clipboardText, copyViaBridge, hasAndroid } from "./bridge";
+import { Toolbox } from "./Toolbox";
+import {
+  downloadImagesAndMusic,
+  downloadUrl,
+  downloadVideoAndAudio,
+  extractLinks,
+  fmtBytes,
+  fmtCount,
+  mediaFilename,
+  onCellular,
+  platformOfUrl,
+  type DownloadStep,
+} from "./lib";
+
+type ParseResult = ApiResponse<typeof api, "parseOne">["result"];
+type HistoryItem = ApiResponse<typeof api, "listHistory">["items"][number];
+type Settings = ApiResponse<typeof api, "getState">["settings"];
+type Tab = "home" | "batch" | "tools" | "settings";
+
+type BatchItem = {
+  url: string;
+  platform: string;
+  selected: boolean;
+  status: "pending" | "parsing" | "done" | "error" | "cancelled";
+  result: ParseResult | null;
+  startedAt: number | null;
+  elapsedMs: number | null;
+  cancelKind: CancelKind | null;
+};
+
+type SingleJob = {
+  url: string;
+  platform: string;
+  startedAt: number;
+  finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
+};
+
+const VERSION = "拾袋应用版 1.4";
+
+// ---------- 解析超时自动取消 + 手动中断 ----------
+// 单条/批量每条最多等 75 秒；到点自动取消，不再一直试。
+// 点「中断解析」立即停止等待并恢复界面；被中断的解析不会记进历史。
+const PARSE_TIMEOUT_MS = 75_000;
+
+type CancelKind = "user" | "timeout";
+
+class CancelledError extends Error {
+  kind: CancelKind;
+  constructor(kind: CancelKind) {
+    super(kind === "user" ? "已中断" : "超时已自动取消");
+    this.name = "CancelledError";
+    this.kind = kind;
+  }
+}
+
+function isCancelled(e: unknown): e is CancelledError {
+  return e instanceof CancelledError;
+}
+
+type JobControl = {
+  cancelled: boolean;
+  cancel: () => void;
+  /** 等待 promise，但用户中断或超过 timeoutMs 就立刻抛 CancelledError，
+   * 不再等服务端慢慢试（服务端有自己的总时限，结果会被丢弃）。 */
+  run: <T>(p: Promise<T>, timeoutMs: number) => Promise<T>;
+};
+
+function createJobControl(): JobControl {
+  let rejectCancel: (e: CancelledError) => void = () => undefined;
+  const cancelPromise = new Promise<never>((_, reject) => {
+    rejectCancel = reject;
+  });
+  // 没人 race 时也不报未处理拒绝；race 时由 race 接住
+  cancelPromise.catch(() => undefined);
+  const control: JobControl = {
+    cancelled: false,
+    cancel() {
+      if (control.cancelled) return;
+      control.cancelled = true;
+      rejectCancel(new CancelledError("user"));
+    },
+    async run<T>(p: Promise<T>, timeoutMs: number): Promise<T> {
+      if (control.cancelled) throw new CancelledError("user");
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new CancelledError("timeout")), timeoutMs);
+      });
+      try {
+        return await Promise.race([p, cancelPromise, timeoutPromise]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    },
+  };
+  return control;
+}
+
+function newJobId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** 通知服务端：这些解析已被用户中断，完成后别再记进历史/统计。 */
+function notifyServerCancel(jobIds: string[]) {
+  const ids = jobIds.filter(Boolean);
+  if (!ids.length) return;
+  void api.cancelParse({ jobIds: ids }).catch(() => undefined);
+}
+
+// ---------- 主题色：任选主色，自动生成整套配色 ----------
+// 只取主色的色相/饱和度，按固定明度生成各角色，保证黑字按钮、
+// 灰字说明、深色进度在任何颜色下都可读。默认蓝色。
+const DEFAULT_THEME_COLOR = "#1f7ad1";
+const THEME_STORAGE_KEY = "shidai-theme-color";
+const THEME_PRESETS: Array<{ name: string; color: string }> = [
+  { name: "蓝色", color: "#1f7ad1" },
+  { name: "粉色", color: "#e88ca0" },
+  { name: "绿色", color: "#1faa59" },
+  { name: "紫色", color: "#7c5cd6" },
+  { name: "橙色", color: "#f08a1d" },
+  { name: "青色", color: "#0aa5b5" },
+  { name: "红色", color: "#e5484d" },
+  { name: "黑白灰", color: "#555555" },
+];
+
+function hexToHsl(hex: string): { h: number; s: number; l: number } {
+  const n = parseInt(hex.slice(1), 16);
+  const r = ((n >> 16) & 255) / 255;
+  const g = ((n >> 8) & 255) / 255;
+  const b = (n & 255) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  if (max === min) return { h: 0, s: 0, l: l * 100 };
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+  else if (max === g) h = ((b - r) / d + 2) * 60;
+  else h = ((r - g) / d + 4) * 60;
+  return { h, s: s * 100, l: l * 100 };
+}
+
+function hslToHex(h: number, s: number, l: number): string {
+  const sn = s / 100;
+  const ln = l / 100;
+  const c = (1 - Math.abs(2 * ln - 1)) * sn;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = ln - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  const to = (v: number) => Math.round((v + m) * 255).toString(16).padStart(2, "0");
+  return `#${to(r)}${to(g)}${to(b)}`;
+}
+
+/** 由主色生成整套 CSS 变量并应用到全站。 */
+function applyThemeColor(hex: string) {
+  const { h, s } = hexToHsl(hex);
+  const grey = s < 12; // 黑白灰：不强行上色
+  const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+  // 黄/橙色相的深色要更暗，进度条和图标才看得清
+  const deepL = h >= 30 && h <= 95 && !grey ? 32 : 38;
+  const vars: Record<string, string> = {
+    "--theme": hslToHex(h, grey ? s : clamp(s, 35, 85), 80),
+    "--theme-soft": hslToHex(h, grey ? s : clamp(s, 30, 70), 93),
+    "--theme-deep": hslToHex(h, grey ? s : clamp(s, 45, 90), deepL),
+    "--bg": hslToHex(h, grey ? 0 : clamp(s, 20, 55), 96),
+    "--dim": hslToHex(h, grey ? 0 : clamp(s, 12, 25), 36),
+    "--border": hslToHex(h, grey ? 0 : clamp(s, 20, 50), 85),
+  };
+  vars["--accent"] = vars["--theme-deep"] ?? DEFAULT_THEME_COLOR;
+  const root = document.documentElement;
+  for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
+}
+
+function readStoredThemeColor(): string {
+  try {
+    const v = localStorage.getItem(THEME_STORAGE_KEY);
+    if (v && /^#[0-9a-fA-F]{6}$/.test(v)) return v.toLowerCase();
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_THEME_COLOR;
+}
+
+function ThemeButton(props: {
+  label: string;
+  icon?: LucideIcon;
+  onClick: () => void;
+  disabled?: boolean;
+}) {
+  const Icon = props.icon;
+  return (
+    <button
+      type="button"
+      disabled={props.disabled}
+      onClick={props.onClick}
+      className="flex items-center justify-center gap-1.5 rounded-full bg-[var(--theme)] px-5 py-2.5 text-sm font-bold text-[var(--ink)] disabled:opacity-40"
+    >
+      {Icon && <Icon size={16} aria-hidden />}
+      {props.label}
+    </button>
+  );
+}
+
+/** Per-file progress/result lines for one-click downloads. */
+function DownloadSteps({ steps }: { steps: DownloadStep[] }) {
+  if (!steps.length) return null;
+  return (
+    <ul className="mt-3 space-y-2" aria-live="polite">
+      {steps.map((step, i) => (
+        <li key={i} className="rounded-2xl bg-[var(--theme-soft)] px-3 py-2.5 text-sm">
+          <p className="flex items-center gap-2 font-bold">
+            {step.state === "saved" && <Check size={16} className="shrink-0 text-[var(--success)]" aria-hidden />}
+            {step.state === "failed" && <X size={16} className="shrink-0 text-[var(--danger)]" aria-hidden />}
+            {step.state === "working" && (
+              <RefreshCw size={15} className="shrink-0 animate-spin" aria-hidden />
+            )}
+            <span className="min-w-0 flex-1 truncate">{step.label}</span>
+            <span
+              className={
+                step.state === "saved"
+                  ? "shrink-0 text-[var(--success)]"
+                  : step.state === "failed"
+                    ? "shrink-0 text-[var(--danger)]"
+                    : "shrink-0 text-[var(--dim)]"
+              }
+            >
+              {step.state === "waiting" && "等待中"}
+              {step.state === "working" && (step.pct !== null ? `${step.pct}%` : "进行中…")}
+              {step.state === "saved" && "已保存"}
+              {step.state === "failed" && "没成功"}
+            </span>
+          </p>
+          {step.state === "working" && (
+            <span className="mt-2 block h-2 overflow-hidden rounded-full bg-white">
+              <span
+                className={`block h-full rounded-full bg-[var(--theme-deep)] transition-all ${step.pct === null ? "w-1/3 animate-pulse" : ""}`}
+                style={step.pct !== null ? { width: `${step.pct}%` } : undefined}
+              />
+            </span>
+          )}
+          {step.detail && <p className="mt-1 leading-relaxed text-[var(--dim)]">{step.detail}</p>}
+          {step.state === "failed" && step.directUrl && (
+            <a
+              href={step.directUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="mt-2 inline-flex items-center gap-1 rounded-full border-2 border-[var(--ink)] bg-white px-3 py-1.5 text-xs font-bold"
+            >
+              <Download size={13} aria-hidden /> 打开直链（长按保存）
+            </a>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+// ---------- 解析进度（按平台历史耗时估算） ----------
+
+/** 各平台首次解析的默认预估耗时（毫秒）；之后按本机实际耗时学习修正。 */
+const PLATFORM_ESTIMATE_MS: Record<string, number> = {
+  抖音: 4000,
+  快手: 5000,
+  小红书: 5000,
+  B站: 4000,
+  微博: 6000,
+  知乎: 5000,
+  网易云音乐: 3000,
+  QQ音乐: 4000,
+  "西瓜/头条": 5000,
+  AcFun: 5000,
+  皮皮虾: 5000,
+  小宇宙: 4000,
+  喜马拉雅: 4000,
+  微信公众号: 5000,
+  YouTube: 6000,
+  TikTok: 5000,
+  X: 5000,
+  Facebook: 7000,
+  Instagram: 6000,
+  Threads: 5000,
+  Reddit: 6000,
+  Pinterest: 4000,
+  Vimeo: 5000,
+  Twitch: 5000,
+  Dailymotion: 5000,
+  SoundCloud: 4000,
+  Spotify: 4000,
+  Telegram: 4000,
+  直链文件: 2000,
+};
+const ESTIMATE_KEY = "shidai-parse-estimates";
+
+function learnedEstimates(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(ESTIMATE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && v >= 800 && v <= 60000) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function estimateMsFor(platform: string): number {
+  return learnedEstimates()[platform] ?? PLATFORM_ESTIMATE_MS[platform] ?? 5000;
+}
+
+/** 每次解析完把实际耗时记下来（指数平滑），下次预估更准。只存本机。 */
+function recordParseDuration(platform: string, elapsedMs: number) {
+  if (!platform || elapsedMs < 200) return;
+  try {
+    const all = learnedEstimates();
+    const prev = all[platform] ?? PLATFORM_ESTIMATE_MS[platform] ?? 5000;
+    const next = Math.min(30000, Math.max(1200, prev * 0.6 + elapsedMs * 0.4));
+    all[platform] = Math.round(next);
+    localStorage.setItem(ESTIMATE_KEY, JSON.stringify(all));
+  } catch {
+    /* 存不了就算了，预估退回默认值 */
+  }
+}
+
+const PARSE_STAGES = ["识别平台", "请求页面", "提取媒体", "整理信息"] as const;
+
+/**
+ * 估算进度模型：百分比随已等待时间平滑逼近但不卡死——
+ * 超过预估后自动放宽剩余时间（越等越久、预估往后推），
+ * 百分比继续缓慢爬升、最高停在 98.5%，完成时才跳 100%。
+ */
+function progressModel(elapsedMs: number, estimateMs: number) {
+  const ratio = elapsedMs / Math.max(estimateMs, 1);
+  const pct = Math.min(98.5, Math.max(elapsedMs > 0 ? 2 : 0, 98.5 * (1 - Math.exp(-2 * ratio))));
+  const stageIndex = ratio < 0.1 ? 0 : ratio < 0.55 ? 1 : ratio < 0.9 ? 2 : 3;
+  const overtime = elapsedMs > estimateMs * 1.15;
+  const remainingMs =
+    elapsedMs < estimateMs
+      ? estimateMs - elapsedMs
+      : Math.min(30000, Math.max(1500, Math.min(8000, estimateMs * 0.4)) + (elapsedMs - estimateMs) * 0.3);
+  return { pct, stageIndex, remainingMs, overtime };
+}
+
+function fmtWait(ms: number): string {
+  const sec = Math.max(ms / 1000, 0.1);
+  if (sec < 60) return `${sec < 10 ? sec.toFixed(1) : Math.round(sec)} 秒`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return s ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+}
+
+function fmtEta(ms: number): string {
+  const sec = Math.max(1, Math.ceil(ms / 1000));
+  if (sec < 60) return `${sec} 秒`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+}
+
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const t = setInterval(() => setNow(Date.now()), 100);
+    return () => clearInterval(t);
+  }, [active]);
+  return now;
+}
+
+/** 一条解析的进度条：阶段、百分比、已等待、预估剩余；完成/失败收尾。 */
+function ParseProgress(props: {
+  platform: string;
+  startedAt: number | null;
+  finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
+  compact?: boolean;
+}) {
+  const running = !props.finished && props.startedAt !== null;
+  const now = useNow(running);
+  const estimateMs = estimateMsFor(props.platform);
+
+  let pct = 0;
+  let headline: string;
+  let detail: string;
+  let barClass = "bg-[var(--theme-deep)]";
+  if (props.finished?.cancelled) {
+    pct = 100;
+    barClass = props.finished.cancelled === "timeout" ? "bg-[var(--danger)]" : "bg-neutral-400";
+    headline = props.finished.cancelled === "timeout" ? "超时已自动取消" : "已中断解析";
+    detail =
+      props.finished.cancelled === "timeout"
+        ? `等了 ${fmtWait(props.finished.elapsedMs)} 还没成功，已自动取消，不再一直试 · 可重新解析`
+        : `已停止等待这条（等了 ${fmtWait(props.finished.elapsedMs)}）· 可重新解析`;
+  } else if (props.finished) {
+    pct = 100;
+    barClass = props.finished.ok ? "bg-[var(--success)]" : "bg-[var(--danger)]";
+    headline = props.finished.ok ? "解析完成" : "解析失败";
+    detail = `用时 ${fmtWait(props.finished.elapsedMs)}`;
+  } else if (props.startedAt === null) {
+    headline = "等待中";
+    detail = `预计约 ${fmtEta(estimateMs)}`;
+  } else {
+    const elapsedMs = Math.max(0, now - props.startedAt);
+    const model = progressModel(elapsedMs, estimateMs);
+    pct = model.pct;
+    headline = PARSE_STAGES[model.stageIndex] ?? "解析中";
+    detail = model.overtime
+      ? `已等待 ${fmtWait(elapsedMs)} · 比预估慢，平台响应较久，还需约 ${fmtEta(model.remainingMs)}`
+      : `已等待 ${fmtWait(elapsedMs)} · 预估还需约 ${fmtEta(model.remainingMs)}`;
+    if (!props.compact) detail += ` · 超过 ${PARSE_TIMEOUT_MS / 1000} 秒自动取消`;
+  }
+
+  return (
+    <div className={props.compact ? "mt-2" : ""}>
+      <p className="flex items-baseline justify-between gap-2 text-sm">
+        <span className="flex min-w-0 items-center gap-1.5 font-bold">
+          {props.finished ? (
+            props.finished.ok ? (
+              <Check size={15} className="shrink-0 text-[var(--success)]" aria-hidden />
+            ) : (
+              <X size={15} className="shrink-0 text-[var(--danger)]" aria-hidden />
+            )
+          ) : running ? (
+            <RefreshCw size={14} className="shrink-0 animate-spin" aria-hidden />
+          ) : null}
+          <span className="truncate">{headline}</span>
+          {!props.finished && props.startedAt !== null && (
+            <span className="hidden shrink-0 text-xs font-normal text-[var(--dim)] min-[420px]:inline">
+              {PARSE_STAGES.map((s, i) => (
+                <span key={s} className={i <= (progressModel(Math.max(0, now - (props.startedAt ?? now)), estimateMs).stageIndex) ? "font-bold text-[var(--ink)]" : ""}>
+                  {i > 0 ? " → " : ""}
+                  {s}
+                </span>
+              ))}
+            </span>
+          )}
+        </span>
+        <span className="shrink-0 font-extrabold tabular-nums">{Math.round(pct)}%</span>
+      </p>
+      <div
+        role="progressbar"
+        aria-label={`${props.platform}解析进度`}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(pct)}
+        aria-valuetext={`${headline}，${Math.round(pct)}%，${detail}`}
+        className="mt-1.5 h-2.5 overflow-hidden rounded-full bg-[var(--theme-soft)]"
+      >
+        <div
+          className={`h-full rounded-full transition-[width] duration-150 ease-linear ${barClass}`}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <p className="mt-1 text-xs tabular-nums text-[var(--dim)]" aria-live="off">
+        {detail}
+      </p>
+    </div>
+  );
+}
+
+function Toggle(props: { label: string; checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={props.checked}
+      aria-label={props.label}
+      onClick={() => props.onChange(!props.checked)}
+      className={`relative h-8 w-14 shrink-0 rounded-full border-2 border-[var(--ink)] transition-colors ${
+        props.checked ? "bg-[var(--ink)]" : "bg-white"
+      }`}
+    >
+      <span
+        className={`absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full transition-all ${
+          props.checked ? "left-[26px] bg-white" : "left-[3px] bg-[var(--ink)]"
+        }`}
+      />
+    </button>
+  );
+}
+
+function ConfirmModal(props: {
+  title: string;
+  body: string;
+  confirmLabel: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center" role="dialog" aria-modal="true" aria-label={props.title}>
+      <div className="w-full max-w-sm rounded-3xl border-2 border-[var(--ink)] bg-white p-5">
+        <h3 className="text-lg font-extrabold text-[var(--text)]">{props.title}</h3>
+        <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">{props.body}</p>
+        <div className="mt-5 flex gap-3">
+          <button type="button" onClick={props.onCancel} className="flex-1 rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold text-[var(--ink)]">
+            先不
+          </button>
+          <button type="button" onClick={props.onConfirm} className="flex-1 rounded-full bg-[var(--ink)] px-4 py-3 font-bold text-white">
+            {props.confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+  const [tab, setTab] = useState<Tab>("home");
+  const [input, setInput] = useState("");
+  const [inputError, setInputError] = useState("");
+  const [clipLinks, setClipLinks] = useState<string[]>([]);
+  const [clipDismissed, setClipDismissed] = useState("");
+  const [detail, setDetail] = useState<ParseResult | null>(null);
+  const [batch, setBatch] = useState<BatchItem[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const batchControlRef = useRef<JobControl | null>(null);
+  const batchJobIdsRef = useRef<Map<string, string>>(new Map());
+  const batchRunSeq = useRef(0);
+  const [singleJob, setSingleJob] = useState<SingleJob | null>(null);
+  const singleJobSeq = useRef(0);
+  const singleControlRef = useRef<JobControl | null>(null);
+  const singleJobIdRef = useRef("");
+  const [sessionCount, setSessionCount] = useState(0);
+  const [toast, setToast] = useState("");
+  const [confirm, setConfirm] = useState<{
+    title: string;
+    body: string;
+    confirmLabel: string;
+    action: () => void;
+  } | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const historyQuery = useQuery({ queryKey: ["history"], queryFn: () => api.listHistory({ limit: 60 }) });
+  const stateQuery = useQuery({ queryKey: ["state"], queryFn: () => api.getState({}) });
+  const settings: Settings =
+    stateQuery.data?.settings ??
+    { wifiOnly: false, autoUpdate: true, anonStats: false, themeColor: DEFAULT_THEME_COLOR };
+  const stats = stateQuery.data?.stats ?? { total: 0, today: 0 };
+
+  // 主题色：先用本机缓存即时上色，服务端设置到达后同步一次；
+  // 选色即时生效，保存防抖合并，持久存服务端设置。
+  const [themeColor, setThemeColor] = useState<string>(() => readStoredThemeColor());
+  const themeColorRef = useRef(themeColor);
+  themeColorRef.current = themeColor;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const themeSyncedRef = useRef(false);
+  const themeTouchedRef = useRef(false);
+  const themeSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    applyThemeColor(themeColor);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, themeColor);
+    } catch {
+      /* ignore */
+    }
+  }, [themeColor]);
+
+  useEffect(() => {
+    if (themeSyncedRef.current || !stateQuery.data) return;
+    themeSyncedRef.current = true;
+    if (!themeTouchedRef.current) setThemeColor(stateQuery.data.settings.themeColor.toLowerCase());
+  }, [stateQuery.data]);
+
+  const saveThemeColor = useCallback(
+    async (color: string) => {
+      try {
+        await api.updateSettings({ ...settingsRef.current, themeColor: color });
+        queryClient.invalidateQueries({ queryKey: ["state"] });
+      } catch {
+        /* 保存失败不打断选色，本机缓存仍保留，下次选色再存 */
+      }
+    },
+    [queryClient],
+  );
+
+  const pickThemeColor = useCallback(
+    (color: string) => {
+      const next = color.toLowerCase();
+      themeTouchedRef.current = true;
+      setThemeColor(next);
+      if (themeSaveTimer.current) clearTimeout(themeSaveTimer.current);
+      themeSaveTimer.current = setTimeout(() => void saveThemeColor(next), 700);
+    },
+    [saveThemeColor],
+  );
+
+  const [dlNotice, setDlNotice] = useState<{
+    label: string;
+    state: "working" | "saved" | "failed";
+    pct: number | null;
+    detail: string;
+    directUrl?: string;
+  } | null>(null);
+  const dlNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 3600);
+  }, []);
+
+  const invalidate = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["history"] });
+    queryClient.invalidateQueries({ queryKey: ["state"] });
+  }, [queryClient]);
+
+  const singleParsing = singleJob !== null && singleJob.finished === null;
+
+  /** 中断当前单条解析：立即停止等待、恢复界面，并通知服务端别记历史。 */
+  const interruptSingleParse = useCallback(() => {
+    notifyServerCancel([singleJobIdRef.current]);
+    singleControlRef.current?.cancel();
+  }, []);
+
+  /** 单条解析：进度条从点击起跑，完成/失败先收尾到 100% 再打开结果；
+   * 超过 75 秒自动取消，浮层「中断解析」可随时停下，不再一直试。 */
+  const startSingleParse = useCallback(
+    (url: string) => {
+      // 上一条还在跑就先停掉它，别让两条结果串台
+      if (singleControlRef.current && !singleControlRef.current.cancelled) {
+        notifyServerCancel([singleJobIdRef.current]);
+        singleControlRef.current.cancel();
+      }
+      const seq = ++singleJobSeq.current;
+      const startedAt = Date.now();
+      const control = createJobControl();
+      const jobId = newJobId();
+      singleControlRef.current = control;
+      singleJobIdRef.current = jobId;
+      setInputError("");
+      setSingleJob({ url, platform: platformOfUrl(url), startedAt, finished: null });
+      void (async () => {
+        try {
+          const data = await control.run(api.parseOne({ url, jobId }), PARSE_TIMEOUT_MS);
+          const elapsedMs = Date.now() - startedAt;
+          recordParseDuration(data.result.platform, elapsedMs);
+          setSessionCount((c) => c + 1);
+          invalidate();
+          if (singleJobSeq.current !== seq) return;
+          setSingleJob({
+            url,
+            platform: data.result.platform,
+            startedAt,
+            finished: { ok: data.result.ok, elapsedMs },
+          });
+          setTimeout(() => {
+            if (singleJobSeq.current === seq) setDetail(data.result);
+          }, 900);
+          setTimeout(() => {
+            if (singleJobSeq.current === seq) setSingleJob(null);
+          }, 1800);
+        } catch (e) {
+          const elapsedMs = Date.now() - startedAt;
+          if (singleJobSeq.current !== seq) return;
+          if (isCancelled(e)) {
+            setSingleJob((prev) =>
+              prev ? { ...prev, finished: { ok: false, elapsedMs, cancelled: e.kind } } : prev,
+            );
+            if (e.kind === "timeout") {
+              notifyServerCancel([jobId]);
+              setInputError(
+                `解析超过 ${PARSE_TIMEOUT_MS / 1000} 秒还没成功，已自动取消，不再一直试。可以重新解析再试一次，或换条链接。`,
+              );
+              showToast("解析超时，已自动取消。可以重新解析。");
+            } else {
+              showToast("已中断解析，不再等这条了。");
+            }
+            invalidate();
+            // 中断/超时浮层留一会儿给「重新解析」，过后自己收起恢复界面
+            setTimeout(() => {
+              if (singleJobSeq.current === seq) setSingleJob(null);
+            }, 6000);
+            return;
+          }
+          setInputError("解析请求没发出去，检查网络再试。");
+          setSingleJob((prev) =>
+            prev ? { ...prev, finished: { ok: false, elapsedMs } } : prev,
+          );
+          setTimeout(() => {
+            if (singleJobSeq.current === seq) setSingleJob(null);
+          }, 1800);
+        }
+      })();
+    },
+    [invalidate, showToast],
+  );
+
+  // Clipboard peek: browsers may refuse without a tap; failures stay silent.
+  const peekClipboard = useCallback(async () => {
+    try {
+      const text = hasAndroid ? clipboardText() : await navigator.clipboard.readText();
+      const links = extractLinks(text);
+      setClipLinks(links);
+    } catch {
+      /* no permission yet */
+    }
+  }, []);
+
+  useEffect(() => {
+    peekClipboard();
+    const onFocus = () => peekClipboard();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [peekClipboard]);
+
+  const clipKey = clipLinks.join("\n");
+  const showClipBanner =
+    clipLinks.length > 0 && clipKey !== clipDismissed && extractLinks(input).join("\n") !== clipKey;
+
+  async function pasteFromClipboard() {
+    try {
+      const text = hasAndroid ? clipboardText() : await navigator.clipboard.readText();
+      if (text.trim()) {
+        setInput(text);
+        setInputError("");
+      } else {
+        setInputError("剪贴板是空的，先去复制一条分享链接。");
+      }
+    } catch {
+      setInputError("没读到剪贴板，长按输入框手动粘贴也行。");
+    }
+  }
+
+  /** 中断批量解析：正在解析的和还没轮到的都停下，已完成的保留。 */
+  const interruptBatchParse = useCallback(() => {
+    notifyServerCancel([...batchJobIdsRef.current.values()]);
+    batchControlRef.current?.cancel();
+    showToast("已中断批量解析，剩余的都不再试了。");
+  }, [showToast]);
+
+  const runBatchParse = useCallback(
+    async (items: BatchItem[]) => {
+      // 上一批还在跑就先停掉，避免两批结果串台
+      if (batchControlRef.current && !batchControlRef.current.cancelled) {
+        notifyServerCancel([...batchJobIdsRef.current.values()]);
+        batchControlRef.current.cancel();
+      }
+      const seq = ++batchRunSeq.current;
+      const control = createJobControl();
+      batchControlRef.current = control;
+      batchJobIdsRef.current = new Map();
+      const isCurrent = () => batchRunSeq.current === seq;
+      const patchBatch = (fn: (prev: BatchItem[]) => BatchItem[]) => {
+        if (isCurrent()) setBatch(fn);
+      };
+      setBatchBusy(true);
+      const queue = items.filter((i) => i.selected && i.status !== "done");
+      const queuedUrls = new Set(queue.map((i) => i.url));
+      patchBatch((prev) =>
+        prev.map((b) =>
+          queuedUrls.has(b.url)
+            ? { ...b, status: "pending", startedAt: null, elapsedMs: null, cancelKind: null }
+            : b,
+        ),
+      );
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < queue.length) {
+          if (control.cancelled) break;
+          const item = queue[cursor++];
+          if (!item) break;
+          const startedAt = Date.now();
+          const jobId = newJobId();
+          batchJobIdsRef.current.set(item.url, jobId);
+          patchBatch((prev) =>
+            prev.map((b) =>
+              b.url === item.url
+                ? { ...b, status: "parsing", startedAt, elapsedMs: null, cancelKind: null }
+                : b,
+            ),
+          );
+          try {
+            // 每条最多等 75 秒：超时自动取消这一条，继续下一条，不一直试
+            const data = await control.run(
+              api.parseOne({ url: item.url, jobId }),
+              PARSE_TIMEOUT_MS,
+            );
+            const elapsedMs = Date.now() - startedAt;
+            recordParseDuration(data.result.platform, elapsedMs);
+            setSessionCount((c) => c + 1);
+            patchBatch((prev) =>
+              prev.map((b) =>
+                b.url === item.url
+                  ? {
+                      ...b,
+                      status: data.result.ok ? "done" : "error",
+                      result: data.result,
+                      platform: data.result.platform,
+                      elapsedMs,
+                      cancelKind: null,
+                    }
+                  : b,
+              ),
+            );
+          } catch (e) {
+            const elapsedMs = Date.now() - startedAt;
+            if (isCancelled(e)) {
+              if (e.kind === "timeout") notifyServerCancel([jobId]);
+              patchBatch((prev) =>
+                prev.map((b) =>
+                  b.url === item.url
+                    ? { ...b, status: "cancelled", elapsedMs, cancelKind: e.kind }
+                    : b,
+                ),
+              );
+              if (e.kind === "user") break;
+              continue;
+            }
+            patchBatch((prev) =>
+              prev.map((b) =>
+                b.url === item.url ? { ...b, status: "error", elapsedMs, cancelKind: null } : b,
+              ),
+            );
+          } finally {
+            batchJobIdsRef.current.delete(item.url);
+          }
+        }
+      };
+      // 最多同时 3 条，逐条进行
+      await Promise.all([worker(), worker(), worker()]);
+      if (control.cancelled) {
+        // 还没轮到的也标成已中断，界面立刻恢复
+        patchBatch((prev) =>
+          prev.map((b) =>
+            queuedUrls.has(b.url) && (b.status === "pending" || b.status === "parsing")
+              ? {
+                  ...b,
+                  status: "cancelled",
+                  cancelKind: "user" as const,
+                  elapsedMs: b.startedAt !== null ? Date.now() - b.startedAt : 0,
+                }
+              : b,
+          ),
+        );
+      }
+      if (isCurrent()) {
+        setBatchBusy(false);
+        invalidate();
+      }
+    },
+    [invalidate],
+  );
+
+  function startParse(text: string) {
+    const links = extractLinks(text);
+    if (!links.length) {
+      setInputError("没识别到链接。把分享口令整段粘进来就行，链接藏在里面也能分解出来。");
+      return;
+    }
+    setInputError("");
+    if (links.length === 1) {
+      const only = links[0];
+      if (only) startSingleParse(only);
+      return;
+    }
+    const items: BatchItem[] = links.map((url) => ({
+      url,
+      platform: platformOfUrl(url),
+      selected: true,
+      status: "pending",
+      result: null,
+      startedAt: null,
+      elapsedMs: null,
+      cancelKind: null,
+    }));
+    setBatch(items);
+    setTab("batch");
+    runBatchParse(items);
+  }
+
+  // 应用版：分享直达（抖音等 App 分享 -> 拾袋）+ 安卓返回键
+  useEffect(() => {
+    const w = window as unknown as {
+      __onShareText?: (text: string) => void;
+      __onBack?: () => boolean;
+    };
+    w.__onShareText = (text: string) => {
+      if (!text) return;
+      setTab("home");
+      setInput(text);
+      setDetail(null);
+      startParse(text);
+    };
+    if (hasAndroid) {
+      try {
+        const queued = Android?.consumeShareText();
+        if (queued) w.__onShareText(queued);
+      } catch {
+        /* ignore */
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    const w = window as unknown as { __onBack?: () => boolean };
+    w.__onBack = () => {
+      if (confirm) {
+        setConfirm(null);
+        return true;
+      }
+      if (detail) {
+        setDetail(null);
+        return true;
+      }
+      if (tab !== "home") {
+        setTab("home");
+        return true;
+      }
+      return false;
+    };
+  });
+
+  // 单条下载：应用内保存（Android 桥直连落盘），进度卡实时显示，
+  // 成功/失败都明说；全部失败才在卡里亮直链供长按保存，绝不跳 CDN 播放页。
+  const guardedDownload = useCallback(
+    (url: string, filename: string, label: string) => {
+      const doIt = async () => {
+        if (dlNoticeTimer.current) clearTimeout(dlNoticeTimer.current);
+        setDlNotice({ label, state: "working", pct: null, detail: "正在下载…" });
+        const outcome = await downloadUrl(url, filename, (p) =>
+          setDlNotice({ label, state: "working", pct: p.pct, detail: p.detail }),
+        );
+        if (outcome.state === "saved") {
+          setDlNotice({
+            label,
+            state: "saved",
+            pct: 100,
+            detail: `已保存到手机（${fmtBytes(outcome.size ?? 0)}）：${outcome.filename ?? filename}`,
+          });
+          dlNoticeTimer.current = setTimeout(() => setDlNotice(null), 5000);
+        } else {
+          setDlNotice({
+            label,
+            state: "failed",
+            pct: null,
+            detail: `${outcome.error ?? "下载失败"}。最后的办法：点下面直链打开后长按选「保存」。`,
+            directUrl: outcome.directUrl,
+          });
+        }
+      };
+      if (settings.wifiOnly && onCellular()) {
+        setConfirm({
+          title: "现在是移动网络",
+          body: "你开了「仅 WiFi 下载」。现在下载会走流量，确定要下吗？",
+          confirmLabel: "用流量下载",
+          action: doIt,
+        });
+      } else {
+        doIt();
+      }
+    },
+    [settings.wifiOnly],
+  );
+
+  async function copyText(text: string, label: string) {
+    try {
+      if (copyViaBridge(text)) {
+        showToast(`${label}已复制。`);
+        return;
+      }
+      await navigator.clipboard.writeText(text);
+      showToast(`${label}已复制。`);
+    } catch {
+      showToast("复制失败，长按文字手动复制吧。");
+    }
+  }
+
+  const tabs: Array<{ id: Tab; label: string; icon: LucideIcon }> = [
+    { id: "home", label: "首页", icon: Home },
+    { id: "batch", label: "批量", icon: Layers },
+    { id: "tools", label: "工具箱", icon: Wrench },
+    { id: "settings", label: "设置", icon: SettingsIcon },
+  ];
+
+  return (
+    <div className="bg-[var(--bg)] text-[var(--text)]">
+      <main className="mx-auto w-full max-w-2xl px-4 pb-44 pt-4">
+        {tab === "home" && (
+          <HomeTab
+            input={input}
+            setInput={setInput}
+            inputError={inputError}
+            parsing={singleParsing}
+            onPaste={pasteFromClipboard}
+            onParse={() => startParse(input)}
+            showClipBanner={showClipBanner}
+            clipLinks={clipLinks}
+            onParseClip={() => {
+              setClipDismissed(clipKey);
+              startParse(clipLinks.join("\n"));
+            }}
+            onDismissClip={() => setClipDismissed(clipKey)}
+            history={historyQuery.data?.items ?? []}
+            historyLoading={historyQuery.isPending}
+            onOpenHistory={(item) => setDetail(item.result)}
+            onReparse={(item) => startSingleParse(item.url)}
+            onDeleteHistory={(item) =>
+              setConfirm({
+                title: "删除这条历史？",
+                body: `「${(item.title || item.url).slice(0, 60)}」会从历史里删掉，解析结果也一起没了，删了找不回来。累计解析次数不受影响。`,
+                confirmLabel: "删除这条",
+                action: async () => {
+                  await api.deleteHistory({ id: item.id });
+                  invalidate();
+                  showToast("这条历史已删除。");
+                },
+              })
+            }
+            onClearHistory={() =>
+              setConfirm({
+                title: "清空全部历史？",
+                body: "所有解析记录都会删掉，删了找不回来。统计数字不受影响。",
+                confirmLabel: "清空历史",
+                action: async () => {
+                  await api.clearHistory({});
+                  invalidate();
+                  showToast("历史已清空。");
+                },
+              })
+            }
+          />
+        )}
+
+        {tab === "batch" && (
+          <BatchTab
+            items={batch}
+            busy={batchBusy}
+            onToggle={(url) =>
+              setBatch((prev) => prev.map((b) => (b.url === url ? { ...b, selected: !b.selected } : b)))
+            }
+            onSelectAll={(v) => setBatch((prev) => prev.map((b) => ({ ...b, selected: v })))}
+            onParseSelected={() => runBatchParse(batch)}
+            onInterrupt={interruptBatchParse}
+            onOpen={(r) => setDetail(r)}
+            onGoHome={() => setTab("home")}
+            guardedDownload={guardedDownload}
+            showToast={showToast}
+            wifiOnly={settings.wifiOnly}
+            setConfirm={setConfirm}
+          />
+        )}
+
+        {tab === "tools" && <Toolbox />}
+
+        {tab === "settings" && (
+          <SettingsTab
+            settings={settings}
+            themeColor={themeColor}
+            onPickTheme={pickThemeColor}
+            onChange={async (next) => {
+              await api.updateSettings({ ...next, themeColor: themeColorRef.current });
+              invalidate();
+            }}
+            showToast={showToast}
+            onClearAll={() =>
+              setConfirm({
+                title: "清空拾袋的全部数据？",
+                body: "历史记录、解析统计、设置开关和主题色都会恢复成刚装好的样子（默认蓝色），删了找不回来。",
+                confirmLabel: "全部清空",
+                action: async () => {
+                  await api.clearAllData({});
+                  setBatch([]);
+                  themeTouchedRef.current = true;
+                  setThemeColor(DEFAULT_THEME_COLOR);
+                  invalidate();
+                  showToast("已清空，拾袋像新的一样。");
+                },
+              })
+            }
+          />
+        )}
+      </main>
+
+      {detail && (
+        <DetailSheet
+          result={detail}
+          sessionCount={sessionCount}
+          todayCount={stats.today}
+          totalCount={stats.total}
+          onClose={() => setDetail(null)}
+          onReparse={() => startSingleParse(detail.sourceUrl)}
+          reparsing={singleParsing}
+          guardedDownload={guardedDownload}
+          copyText={copyText}
+          wifiOnly={settings.wifiOnly}
+          setConfirm={setConfirm}
+          showToast={showToast}
+        />
+      )}
+
+      {confirm && (
+        <ConfirmModal
+          title={confirm.title}
+          body={confirm.body}
+          confirmLabel={confirm.confirmLabel}
+          onCancel={() => setConfirm(null)}
+          onConfirm={() => {
+            const action = confirm.action;
+            setConfirm(null);
+            action();
+          }}
+        />
+      )}
+
+      {singleJob && (
+        <div className="fixed inset-x-0 bottom-24 z-50 px-4 pb-safe">
+          <div className="mx-auto w-full max-w-2xl rounded-3xl border-2 border-[var(--ink)] bg-white p-4 shadow-xl">
+            <p className="flex items-center gap-2 text-sm font-extrabold">
+              <span className="rounded-full bg-[var(--theme)] px-2 py-0.5 text-xs">{singleJob.platform}</span>
+              {singleJob.finished
+                ? singleJob.finished.cancelled === "timeout"
+                  ? "超时已自动取消"
+                  : singleJob.finished.cancelled === "user"
+                    ? "已中断解析"
+                    : singleJob.finished.ok
+                      ? "拾进袋里啦"
+                      : "这条没解析出来"
+                : "正在解析"}
+              <span className="ml-auto text-xs font-normal text-[var(--dim)]">
+                进度按该平台以往耗时估算
+              </span>
+            </p>
+            <div className="mt-2">
+              <ParseProgress
+                platform={singleJob.platform}
+                startedAt={singleJob.startedAt}
+                finished={singleJob.finished}
+              />
+            </div>
+            {!singleJob.finished && (
+              <button
+                type="button"
+                onClick={interruptSingleParse}
+                className="mt-3 flex w-full items-center justify-center gap-2 rounded-full border-2 border-[var(--danger)] bg-white px-4 py-3 text-base font-extrabold text-[var(--danger)] active:bg-red-50"
+              >
+                <X size={18} aria-hidden /> 中断解析
+              </button>
+            )}
+            {singleJob.finished?.cancelled && (
+              <div className="mt-3 flex gap-3">
+                <button
+                  type="button"
+                  onClick={() => startSingleParse(singleJob.url)}
+                  className="flex flex-1 items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white"
+                >
+                  <RefreshCw size={16} aria-hidden /> 重新解析
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    singleJobSeq.current++;
+                    setSingleJob(null);
+                  }}
+                  className="rounded-full border-2 border-[var(--ink)] bg-white px-5 py-3 font-bold"
+                >
+                  关闭
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {dlNotice && (
+        <div className="fixed inset-x-0 bottom-24 z-[60] px-4 pb-safe" role="status" aria-live="polite">
+          <div className="mx-auto w-full max-w-2xl rounded-3xl border-2 border-[var(--ink)] bg-white p-4 shadow-xl">
+            <p className="flex items-center gap-2 text-sm font-extrabold">
+              {dlNotice.state === "working" && <RefreshCw size={15} className="shrink-0 animate-spin" aria-hidden />}
+              {dlNotice.state === "saved" && <Check size={16} className="shrink-0 text-[var(--success)]" aria-hidden />}
+              {dlNotice.state === "failed" && <X size={16} className="shrink-0 text-[var(--danger)]" aria-hidden />}
+              <span className="min-w-0 flex-1 truncate">
+                {dlNotice.state === "working"
+                  ? `正在下载${dlNotice.label}`
+                  : dlNotice.state === "saved"
+                    ? `${dlNotice.label}下载完成`
+                    : `${dlNotice.label}没下成`}
+              </span>
+              {dlNotice.state === "working" && dlNotice.pct !== null && (
+                <span className="shrink-0 text-[var(--dim)]">{dlNotice.pct}%</span>
+              )}
+              {dlNotice.state !== "working" && (
+                <button
+                  type="button"
+                  aria-label="关闭下载提示"
+                  onClick={() => setDlNotice(null)}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-2 border-[var(--ink)]"
+                >
+                  <X size={15} aria-hidden />
+                </button>
+              )}
+            </p>
+            {dlNotice.state === "working" && (
+              <span className="mt-2 block h-2 overflow-hidden rounded-full bg-[var(--theme-soft)]">
+                <span
+                  className={`block h-full rounded-full bg-[var(--theme-deep)] transition-all ${dlNotice.pct === null ? "w-1/3 animate-pulse" : ""}`}
+                  style={dlNotice.pct !== null ? { width: `${dlNotice.pct}%` } : undefined}
+                />
+              </span>
+            )}
+            <p className="mt-1.5 break-all text-sm leading-relaxed text-[var(--dim)]">{dlNotice.detail}</p>
+            {dlNotice.state === "failed" && dlNotice.directUrl && (
+              <a
+                href={dlNotice.directUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-2 inline-flex items-center gap-1 rounded-full bg-[var(--theme)] px-4 py-2 text-sm font-bold text-[var(--ink)]"
+              >
+                <Download size={14} aria-hidden /> 打开直链（长按保存）
+              </a>
+            )}
+          </div>
+        </div>
+      )}
+
+      {toast && (
+        <div
+          role="status"
+          className={`fixed inset-x-0 z-40 flex justify-center px-4 ${singleJob ? "bottom-60" : "bottom-24"}`}
+        >
+          <p className="max-w-md rounded-full bg-[var(--ink)] px-5 py-3 text-center text-sm font-semibold text-white shadow-lg">
+            {toast}
+          </p>
+        </div>
+      )}
+
+      <nav aria-label="主导航" className="fixed inset-x-0 bottom-0 z-30 border-t-2 border-[var(--ink)] bg-white pb-safe">
+        <div className="mx-auto grid max-w-2xl grid-cols-4">
+          {tabs.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              aria-current={tab === id ? "page" : undefined}
+              onClick={() => setTab(id)}
+              className={`flex flex-col items-center gap-0.5 py-2.5 text-xs font-bold transition-colors duration-200 ${
+                tab === id ? "text-[var(--ink)]" : "text-[var(--dim)]"
+              }`}
+            >
+              <span className={`rounded-full px-4 py-1 transition-all duration-200 ${tab === id ? "scale-110 bg-[var(--theme)]" : "scale-100"}`}>
+                <Icon size={20} aria-hidden />
+              </span>
+              {label}
+              {id === "batch" && batch.length > 0 && <span className="sr-only">（{batch.length} 条）</span>}
+            </button>
+          ))}
+        </div>
+      </nav>
+    </div>
+  );
+}
+
+// ---------- 首页 ----------
+
+function HomeTab(props: {
+  input: string;
+  setInput: (v: string) => void;
+  inputError: string;
+  parsing: boolean;
+  onPaste: () => void;
+  onParse: () => void;
+  showClipBanner: boolean;
+  clipLinks: string[];
+  onParseClip: () => void;
+  onDismissClip: () => void;
+  history: HistoryItem[];
+  historyLoading: boolean;
+  onOpenHistory: (item: HistoryItem) => void;
+  onReparse: (item: HistoryItem) => void;
+  onDeleteHistory: (item: HistoryItem) => void;
+  onClearHistory: () => void;
+}) {
+  const clipSummary = (() => {
+    const counts = new Map<string, number>();
+    for (const u of props.clipLinks) counts.set(platformOfUrl(u), (counts.get(platformOfUrl(u)) ?? 0) + 1);
+    return [...counts.entries()].map(([p, n]) => `${p} ${n}`).join(" · ");
+  })();
+  const inputLinks = extractLinks(props.input);
+  const inputPlatforms = [...new Set(inputLinks.map((u) => platformOfUrl(u)))];
+
+  return (
+    <div>
+      <header className="flex items-center gap-3 py-2">
+        <img
+          src="./icon.png"
+          alt=""
+          aria-hidden
+          className="h-12 w-12 shrink-0 rounded-2xl border-2 border-[var(--ink)] object-cover"
+        />
+        <div>
+          <h1 className="text-3xl font-extrabold leading-none">拾袋</h1>
+          <p className="mt-1 text-sm text-[var(--dim)]">好东西，拾进袋里</p>
+        </div>
+      </header>
+
+      <section className="mt-4 rounded-[28px] border-2 border-[var(--ink)] bg-white p-4 shadow-[5px_5px_0_var(--theme)]">
+        <div className="flex items-center justify-between gap-2 px-1">
+          <label htmlFor="paste-box" className="text-sm font-extrabold">
+            分享口令 / 链接
+          </label>
+          <span
+            aria-live="polite"
+            className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-bold ${
+              inputLinks.length
+                ? "bg-[var(--theme)] text-[var(--ink)]"
+                : "bg-[var(--theme-soft)] text-[var(--dim)]"
+            }`}
+          >
+            {inputLinks.length
+              ? `已识别 ${inputLinks.length} 条 · ${inputPlatforms.join("、")}`
+              : props.input.trim()
+                ? "还没识别到链接"
+                : "整段粘贴就行"}
+          </span>
+        </div>
+        <div className="relative mt-2.5 rounded-[22px] border-2 border-[var(--ink)] bg-[var(--theme-soft)] transition-colors focus-within:bg-white focus-within:shadow-[4px_4px_0_var(--theme)]">
+          <textarea
+            id="paste-box"
+            value={props.input}
+            onChange={(e) => props.setInput(e.target.value)}
+            rows={4}
+            placeholder={"把分享口令整段粘到这里…\n比如抖音/TikTok 的分享文本，链接藏在里面也能分解出来；多条一起粘会自动去批量。"}
+            className="w-full resize-none rounded-[20px] bg-transparent px-4 pb-8 pt-3.5 text-base leading-relaxed text-[var(--text)] outline-none placeholder:text-[var(--dim)]"
+          />
+          <span className="pointer-events-none absolute bottom-2.5 left-4 text-xs text-[var(--dim)]">
+            {props.input.length} 字{inputLinks.length ? ` · ${inputLinks.length} 条链接` : ""}
+          </span>
+          {props.input && (
+            <button
+              type="button"
+              aria-label="清空输入框"
+              onClick={() => props.setInput("")}
+              className="absolute bottom-1.5 right-2 flex h-8 w-8 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-white text-[var(--ink)]"
+            >
+              <X size={15} aria-hidden />
+            </button>
+          )}
+        </div>
+        {inputLinks.length > 0 && (
+          <ul aria-label="已识别的链接" className="mt-2.5 flex flex-col gap-1.5">
+            {inputLinks.slice(0, 5).map((u) => (
+              <li
+                key={u}
+                className="flex min-w-0 items-center gap-2 rounded-full bg-[var(--theme-soft)] py-1 pl-1 pr-3 text-xs"
+              >
+                <span className="shrink-0 rounded-full bg-[var(--theme)] px-2 py-0.5 font-extrabold text-[var(--ink)]">
+                  {platformOfUrl(u)}
+                </span>
+                <span className="min-w-0 truncate font-semibold text-[var(--ink)]">{u}</span>
+              </li>
+            ))}
+            {inputLinks.length > 5 && (
+              <li className="px-2 text-xs font-semibold text-[var(--dim)]">
+                还有 {inputLinks.length - 5} 条，解析时一起分解
+              </li>
+            )}
+          </ul>
+        )}
+        {props.inputError && (
+          <p role="alert" className="mt-2 px-1 text-sm font-semibold text-[var(--danger)]">
+            {props.inputError}
+          </p>
+        )}
+        <div className="mt-3 flex gap-3">
+          <button
+            type="button"
+            onClick={props.onPaste}
+            className="flex items-center gap-1.5 rounded-full border-2 border-[var(--ink)] bg-white px-6 py-3.5 text-base font-bold text-[var(--ink)] active:bg-[var(--theme-soft)]"
+          >
+            <Clipboard size={18} aria-hidden /> 粘贴
+          </button>
+          <button
+            type="button"
+            onClick={props.onParse}
+            disabled={props.parsing || inputLinks.length === 0}
+            className="flex-1 rounded-full bg-[var(--ink)] px-6 py-3.5 text-base font-extrabold text-white shadow-[4px_4px_0_var(--theme)] transition-opacity disabled:opacity-35 disabled:shadow-none"
+          >
+            {props.parsing
+              ? "解析中…"
+              : inputLinks.length > 1
+                ? `批量解析 ${inputLinks.length} 条`
+                : inputLinks.length === 1
+                  ? `解析这条${inputPlatforms[0] ?? ""}链接`
+                  : "解析"}
+          </button>
+        </div>
+        <p className="mt-3 text-xs leading-relaxed text-[var(--dim)]">
+          国内：抖音、快手、小红书、B站、微博、知乎、网易云等；国外：X、TikTok、YouTube、Facebook、Instagram、Threads、Reddit、Pinterest、Vimeo、Twitch 片段等。整段分享文本粘进来自动分解识别，不用选平台。解析超过 75 秒还没成功会自动取消，不一直试；解析中也可以点「中断解析」立刻停下。只抓公开页面，不碰你的账号和 Cookie；登录墙/地区限制会如实说明。
+        </p>
+      </section>
+
+      {props.showClipBanner && (
+        <section className="mt-3 flex items-center gap-3 rounded-3xl border-2 border-[var(--ink)] bg-[var(--theme-soft)] p-4">
+          <p className="min-w-0 flex-1 text-sm font-semibold">
+            剪贴板有 {props.clipLinks.length} 条链接：{clipSummary}
+          </p>
+          <button
+            type="button"
+            onClick={props.onParseClip}
+            className="shrink-0 rounded-2xl bg-[var(--ink)] px-5 py-3 font-bold text-white"
+          >
+            解析它
+          </button>
+          <button type="button" aria-label="忽略剪贴板链接" onClick={props.onDismissClip} className="shrink-0 p-1 text-[var(--dim)]">
+            <X size={18} aria-hidden />
+          </button>
+        </section>
+      )}
+
+      <div className="mt-7 flex items-end justify-between gap-2">
+        <h2 className="text-xl font-extrabold">
+          历史
+          {props.history.length > 0 && (
+            <span className="ml-2 rounded-full bg-[var(--theme)] px-2 py-0.5 align-middle text-xs font-extrabold text-[var(--ink)]">
+              {props.history.length} 条
+            </span>
+          )}
+        </h2>
+        {props.history.length > 0 && (
+          <div className="flex shrink-0 items-center gap-3">
+            <span className="hidden text-sm text-[var(--dim)] min-[420px]:inline">点开重新解析</span>
+            <button
+              type="button"
+              onClick={props.onClearHistory}
+              className="flex items-center gap-1 rounded-full border-2 border-[var(--danger)] bg-white px-3 py-1.5 text-sm font-bold text-[var(--danger)]"
+            >
+              <Trash2 size={14} aria-hidden /> 全部清空
+            </button>
+          </div>
+        )}
+      </div>
+
+      {props.historyLoading ? (
+        <p className="mt-4 text-sm text-[var(--dim)]">正在翻袋子…</p>
+      ) : props.history.length === 0 ? (
+        <div className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white px-4 py-10 text-center">
+          <p className="text-lg font-bold">暂无历史</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">解析过的会出现在这里</p>
+        </div>
+      ) : (
+        <ul className="mt-3 flex flex-col gap-3">
+          {props.history.map((item) => (
+            <li key={item.id} className="rounded-3xl border-2 border-[var(--ink)] bg-white p-3">
+              <div className="flex gap-3">
+                {item.cover ? (
+                  <img
+                    src={item.cover}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    className="h-16 w-16 shrink-0 rounded-2xl object-cover"
+                    onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
+                  />
+                ) : (
+                  <span aria-hidden className="flex h-16 w-16 shrink-0 items-center justify-center rounded-2xl bg-[var(--theme-soft)] text-[var(--theme-deep)]">
+                    {item.result.kind === "images" ? <ImageIcon size={26} /> : item.result.kind === "audio" ? <Music size={26} /> : <Film size={26} />}
+                  </span>
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="flex items-center gap-2 text-xs font-bold">
+                    <span className="rounded-full bg-[var(--theme)] px-2 py-0.5">{item.platform}</span>
+                    <span className={item.ok ? "text-[var(--success)]" : "text-[var(--danger)]"}>
+                      {item.ok ? "解析成功" : "解析失败"}
+                    </span>
+                    <span className="font-normal text-[var(--dim)]">
+                      {new Date(item.createdAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`删除这条历史：${item.title || item.url}`}
+                      onClick={() => props.onDeleteHistory(item)}
+                      className="ml-auto flex shrink-0 items-center gap-1 rounded-full bg-[var(--theme-soft)] px-2.5 py-1.5 text-xs font-extrabold text-[var(--danger)] active:bg-[var(--theme)]"
+                    >
+                      <Trash2 size={14} aria-hidden /> 删除
+                    </button>
+                  </p>
+                  <p className="mt-1 line-clamp-2 text-sm font-semibold leading-snug">
+                    {item.title || item.error || item.url}
+                  </p>
+                  {item.author && <p className="mt-0.5 text-xs text-[var(--dim)]">@{item.author}</p>}
+                </div>
+              </div>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => props.onOpenHistory(item)}
+                  className="flex-1 rounded-full bg-[var(--theme)] px-4 py-2 text-sm font-bold text-[var(--ink)]"
+                >
+                  查看结果
+                </button>
+                <button
+                  type="button"
+                  onClick={() => props.onReparse(item)}
+                  className="flex items-center gap-1 rounded-full border-2 border-[var(--ink)] px-4 py-2 text-sm font-bold"
+                >
+                  <RefreshCw size={14} aria-hidden /> 重新解析
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// ---------- 批量解析 ----------
+
+function BatchTab(props: {
+  items: BatchItem[];
+  busy: boolean;
+  onToggle: (url: string) => void;
+  onSelectAll: (v: boolean) => void;
+  onParseSelected: () => void;
+  onInterrupt: () => void;
+  onOpen: (r: ParseResult) => void;
+  onGoHome: () => void;
+  guardedDownload: (url: string, filename: string, label: string) => void;
+  showToast: (msg: string) => void;
+  wifiOnly: boolean;
+  setConfirm: (c: { title: string; body: string; confirmLabel: string; action: () => void } | null) => void;
+}) {
+  const [downloading, setDownloading] = useState(false);
+  const [oneClickSteps, setOneClickSteps] = useState<DownloadStep[]>([]);
+  const [oneClickBusy, setOneClickBusy] = useState(false);
+  const selected = props.items.filter((i) => i.selected);
+  const doneSelected = selected.filter((i) => i.status === "done" && i.result);
+  const videoAudioSelected = doneSelected.filter(
+    (i) => i.result && (i.result.videoUrl || i.result.musicUrl || i.result.images.length > 0),
+  );
+
+  // 顶部总进度：已完成 x/共 y（按已选条数），百分比含正在解析条目的估算进度
+  const batchNow = useNow(props.busy);
+  const finishedSelected = selected.filter(
+    (i) => i.status === "done" || i.status === "error" || i.status === "cancelled",
+  );
+  const failedSelected = selected.filter((i) => i.status === "error");
+  const cancelledSelected = selected.filter((i) => i.status === "cancelled");
+  const parsingSelected = selected.filter((i) => i.status === "parsing" && i.startedAt !== null);
+  const pendingSelected = selected.filter((i) => i.status === "pending");
+  const showBatchProgress =
+    selected.length > 0 && (props.busy || finishedSelected.length > 0 || parsingSelected.length > 0);
+  const batchPartial = parsingSelected.reduce((sum, i) => {
+    const elapsed = Math.max(0, batchNow - (i.startedAt ?? batchNow));
+    return sum + progressModel(elapsed, estimateMsFor(i.platform)).pct / 100;
+  }, 0);
+  const batchPct =
+    selected.length > 0
+      ? Math.min(100, ((finishedSelected.length + batchPartial) / selected.length) * 100)
+      : 0;
+  const batchRemainingWorkMs =
+    pendingSelected.reduce((sum, i) => sum + estimateMsFor(i.platform), 0) +
+    parsingSelected.reduce((sum, i) => {
+      const elapsed = Math.max(0, batchNow - (i.startedAt ?? batchNow));
+      return sum + progressModel(elapsed, estimateMsFor(i.platform)).remainingMs;
+    }, 0);
+  const batchEtaMs =
+    batchRemainingWorkMs / Math.max(1, Math.min(3, pendingSelected.length + parsingSelected.length));
+  const batchStartedAt = props.items.reduce<number | null>(
+    (min, i) => (i.startedAt !== null && (min === null || i.startedAt < min) ? i.startedAt : min),
+    null,
+  );
+  const batchElapsedMs = batchStartedAt !== null ? Math.max(0, batchNow - batchStartedAt) : 0;
+  // 全部结束后的总用时按每条实际起止算，切页回来不会继续涨
+  const batchFinishedElapsedMs =
+    batchStartedAt !== null
+      ? Math.max(
+          0,
+          props.items.reduce(
+            (max, i) =>
+              i.startedAt !== null && i.elapsedMs !== null
+                ? Math.max(max, i.startedAt + i.elapsedMs)
+                : max,
+            batchStartedAt,
+          ) - batchStartedAt,
+        )
+      : 0;
+  const batchAllFinished =
+    !props.busy && selected.length > 0 && finishedSelected.length === selected.length;
+
+  async function downloadAllVideoAudio() {
+    const targets = videoAudioSelected
+      .map((i) => i.result)
+      .filter((r): r is ParseResult => Boolean(r));
+    if (!targets.length) {
+      props.showToast("还没有带视频/音频的解析成功条目，先解析再下载。");
+      return;
+    }
+    const doIt = async () => {
+      setOneClickBusy(true);
+      let saved = 0;
+      let failed = 0;
+      const allSteps: DownloadStep[] = [];
+      for (const r of targets) {
+        const shortTitle = (r.title || r.platform).slice(0, 18);
+        const base = allSteps.length;
+        const onSteps = (steps: DownloadStep[]) => {
+          const labeled = steps.map((s) => ({ ...s, label: `《${shortTitle}》${s.label}` }));
+          allSteps.splice(base, labeled.length, ...labeled);
+          setOneClickSteps([...allSteps]);
+        };
+        const res =
+          !r.videoUrl && r.images.length > 0
+            ? await downloadImagesAndMusic(r, onSteps)
+            : await downloadVideoAndAudio(r, onSteps);
+        saved += res.saved;
+        failed += res.failed;
+        await new Promise((res2) => setTimeout(res2, 600));
+      }
+      setOneClickBusy(false);
+      props.showToast(
+        failed
+          ? `下完啦：${saved} 个文件已保存到手机，${failed} 个没成功，原因和直链看列表。`
+          : `全部 ${saved} 个文件（视频+音频）已保存到手机。`,
+      );
+    };
+    if (props.wifiOnly && onCellular()) {
+      props.setConfirm({
+        title: "现在是移动网络",
+        body: `你开了「仅 WiFi 下载」。一键下载 ${targets.length} 条的视频+音频会走不少流量，确定要下吗？`,
+        confirmLabel: "用流量下载",
+        action: doIt,
+      });
+    } else {
+      doIt();
+    }
+  }
+
+  async function downloadAll() {
+    const targets = doneSelected
+      .map((i) => i.result)
+      .filter((r): r is ParseResult => Boolean(r))
+      .map((r) => {
+        if (r.videoUrl) return { url: r.videoUrl, name: mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "拾袋视频", url: r.videoUrl, fallbackExt: "mp4" }), label: `《${(r.title || r.platform).slice(0, 18)}》视频` };
+        if (r.images[0]) return { url: r.images[0], name: mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "拾袋图片", url: r.images[0], fallbackExt: "jpg" }), label: `《${(r.title || r.platform).slice(0, 18)}》图片` };
+        if (r.musicUrl) return { url: r.musicUrl, name: mediaFilename({ platform: r.platform, author: r.author, title: r.musicTitle || r.title, fallback: "拾袋音频", url: r.musicUrl, fallbackExt: "mp3" }), label: `《${(r.title || r.platform).slice(0, 18)}》音乐` };
+        return null;
+      })
+      .filter((t): t is { url: string; name: string; label: string } => Boolean(t));
+    if (!targets.length) {
+      props.showToast("还没有解析成功的条目，先解析再下载。");
+      return;
+    }
+    const doIt = async () => {
+      setDownloading(true);
+      const steps: DownloadStep[] = targets.map((t) => ({
+        label: t.label,
+        state: "waiting",
+        pct: null,
+        detail: "",
+      }));
+      setOneClickSteps([...steps]);
+      let saved = 0;
+      let failed = 0;
+      for (let i = 0; i < targets.length; i++) {
+        const t = targets[i];
+        const step = steps[i];
+        if (!t || !step) continue;
+        step.state = "working";
+        step.detail = "正在下载…";
+        setOneClickSteps([...steps]);
+        const outcome = await downloadUrl(t.url, t.name, (pr) => {
+          step.pct = pr.pct;
+          step.detail = pr.detail;
+          setOneClickSteps([...steps]);
+        });
+        if (outcome.state === "saved") {
+          saved++;
+          step.state = "saved";
+          step.pct = 100;
+          step.detail = `已保存到手机（${fmtBytes(outcome.size ?? 0)}）`;
+        } else {
+          failed++;
+          step.state = "failed";
+          step.pct = null;
+          step.directUrl = outcome.directUrl;
+          step.detail = `${outcome.error ?? "下载失败"}。最后的办法：点下面直链打开后长按选「保存」。`;
+        }
+        setOneClickSteps([...steps]);
+        await new Promise((r) => setTimeout(r, 600));
+      }
+      setDownloading(false);
+      props.showToast(
+        failed
+          ? `下完啦：${saved} 条已保存到手机，${failed} 条没成功，原因和直链看列表。`
+          : `全部 ${saved} 条已保存到手机。`,
+      );
+    };
+    if (props.wifiOnly && onCellular()) {
+      props.setConfirm({
+        title: "现在是移动网络",
+        body: `你开了「仅 WiFi 下载」。批量下载 ${targets.length} 条会走不少流量，确定要下吗？`,
+        confirmLabel: "用流量下载",
+        action: doIt,
+      });
+    } else {
+      doIt();
+    }
+  }
+
+  if (!props.items.length) {
+    return (
+      <div>
+        <h2 className="text-2xl font-extrabold">批量解析</h2>
+        <p className="mt-1 text-sm text-[var(--dim)]">自动分解 · 分门别类 · 一起下载</p>
+        <div className="mt-4 rounded-3xl border-2 border-[var(--ink)] bg-white px-4 py-10 text-center">
+          <p className="text-lg font-bold">还没有批量任务</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">在首页一次粘贴多条分享口令，就会自动分解到这里。</p>
+          <button type="button" onClick={props.onGoHome} className="mt-5 rounded-full bg-[var(--ink)] px-6 py-3 font-bold text-white">
+            去首页粘贴
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <h2 className="text-2xl font-extrabold">批量解析</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">自动分解 · 分门别类 · 一起下载</p>
+
+      <section className="mt-4 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
+        <div className="flex items-center justify-between">
+          <p className="text-base font-bold">
+            共 {props.items.length} 条 · 已选 {selected.length} 条
+          </p>
+          <div className="flex gap-3 text-sm font-semibold">
+            <button type="button" onClick={() => props.onSelectAll(true)}>全选</button>
+            <button type="button" onClick={() => props.onSelectAll(false)} className="text-[var(--dim)]">全不选</button>
+          </div>
+        </div>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          批量粘贴批量下载，最多同时 3 条，逐条进行。每条超过 {PARSE_TIMEOUT_MS / 1000} 秒还没成功就自动取消那一条，不一直试；也可以随时点「中断解析」停下剩余全部。
+        </p>
+        {showBatchProgress && (
+          <div className="mt-3 rounded-2xl bg-[var(--theme-soft)] px-3 py-3">
+            <p className="flex items-baseline justify-between gap-2 text-sm">
+              <span className="font-bold">
+                {batchAllFinished
+                  ? failedSelected.length || cancelledSelected.length
+                    ? `解析结束：${doneSelected.length} 条成功${failedSelected.length ? `，${failedSelected.length} 条失败` : ""}${cancelledSelected.length ? `，${cancelledSelected.length} 条已取消` : ""}`
+                    : "全部解析完成"
+                  : `正在解析 · 已完成 ${finishedSelected.length}/${selected.length}`}
+              </span>
+              <span className="shrink-0 font-extrabold tabular-nums">{Math.round(batchPct)}%</span>
+            </p>
+            <div
+              role="progressbar"
+              aria-label="批量解析总进度"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(batchPct)}
+              aria-valuetext={`已完成 ${finishedSelected.length} 条，共 ${selected.length} 条，${Math.round(batchPct)}%`}
+              className="mt-1.5 h-2.5 overflow-hidden rounded-full bg-white"
+            >
+              <div
+                className={`h-full rounded-full transition-[width] duration-150 ease-linear ${
+                  batchAllFinished
+                    ? failedSelected.length || cancelledSelected.length
+                      ? "bg-[var(--danger)]"
+                      : "bg-[var(--success)]"
+                    : "bg-[var(--theme-deep)]"
+                }`}
+                style={{ width: `${batchPct}%` }}
+              />
+            </div>
+            <p className="mt-1 text-xs tabular-nums text-[var(--dim)]">
+              {batchAllFinished
+                ? `共 ${selected.length} 条 · 总用时 ${fmtWait(batchFinishedElapsedMs)}${cancelledSelected.length ? " · 已取消的条目点「解析所选」可重试" : ""}`
+                : `已完成 ${finishedSelected.length}/${selected.length} 条${
+                    failedSelected.length ? `（${failedSelected.length} 条失败）` : ""
+                  }${
+                    cancelledSelected.length ? `（${cancelledSelected.length} 条已取消）` : ""
+                  } · 已等待 ${fmtWait(batchElapsedMs)} · 预估还需约 ${fmtEta(batchEtaMs)}`}
+            </p>
+          </div>
+        )}
+        {props.busy && (
+          <button
+            type="button"
+            onClick={props.onInterrupt}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-full border-2 border-[var(--danger)] bg-white px-4 py-3.5 text-base font-extrabold text-[var(--danger)] active:bg-red-50"
+          >
+            <X size={18} aria-hidden /> 中断解析（停下剩余全部）
+          </button>
+        )}
+        <div className="mt-3 flex gap-3">
+          <button
+            type="button"
+            onClick={props.onParseSelected}
+            disabled={props.busy || !selected.length}
+            className="flex-1 rounded-2xl border-2 border-[var(--ink)] bg-white px-4 py-3.5 font-bold disabled:opacity-40"
+          >
+            {props.busy ? "解析中…" : "解析所选"}
+          </button>
+          <button
+            type="button"
+            onClick={downloadAll}
+            disabled={downloading || !doneSelected.length}
+            className="flex-1 rounded-2xl bg-[var(--ink)] px-4 py-3.5 font-bold text-white disabled:opacity-40"
+          >
+            {downloading ? "下载中…" : `全部下载（${doneSelected.length}）`}
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={downloadAllVideoAudio}
+          disabled={oneClickBusy || downloading || !videoAudioSelected.length}
+          className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--theme)] px-4 py-3.5 text-base font-extrabold text-[var(--ink)] disabled:opacity-40"
+        >
+          <Download size={18} aria-hidden />
+          {oneClickBusy ? "正在下载…" : `一键下载全部视频/图集+音频（${videoAudioSelected.length} 条）`}
+        </button>
+        <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
+          每条一起下：视频条下视频+音频（有背景音乐直链就下原音乐，没有就从视频提取音频），图集条下全部图片+背景音乐。浏览器若问是否允许多个下载，选「允许」。
+        </p>
+        <DownloadSteps steps={oneClickSteps} />
+      </section>
+
+      <ul className="mt-3 flex flex-col gap-3">
+        {props.items.map((item) => (
+          <li key={item.url} className="rounded-3xl border-2 border-[var(--ink)] bg-white p-3">
+            <label className="flex cursor-pointer items-start gap-3">
+              <input
+                type="checkbox"
+                checked={item.selected}
+                onChange={() => props.onToggle(item.url)}
+                aria-label={`选择 ${item.result?.title || item.url}`}
+                className="mt-1 h-5 w-5 shrink-0 accent-black"
+              />
+              <span className="min-w-0 flex-1">
+                <span className="flex flex-wrap items-center gap-2 text-xs font-bold">
+                  <span className="rounded-full bg-[var(--theme)] px-2 py-0.5">{item.platform}</span>
+                  <span
+                    className={
+                      item.status === "done"
+                        ? "text-[var(--success)]"
+                        : item.status === "error" || item.cancelKind === "timeout"
+                          ? "text-[var(--danger)]"
+                          : "text-[var(--dim)]"
+                    }
+                  >
+                    {item.status === "pending" && "待解析"}
+                    {item.status === "parsing" && "解析中…"}
+                    {item.status === "done" && "解析成功"}
+                    {item.status === "error" && "解析失败"}
+                    {item.status === "cancelled" &&
+                      (item.cancelKind === "timeout" ? "超时已自动取消" : "已中断")}
+                  </span>
+                </span>
+                <span className="mt-1 line-clamp-2 block text-sm font-semibold leading-snug">
+                  {item.result?.title || item.result?.error || item.url}
+                </span>
+                {item.result?.author && (
+                  <span className="mt-0.5 block text-xs text-[var(--dim)]">@{item.result.author}</span>
+                )}
+              </span>
+              {item.result?.ok &&
+                (item.result.cover ? (
+                  <img
+                    src={item.result.cover}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    className="h-14 w-14 shrink-0 rounded-xl object-cover"
+                    onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
+                  />
+                ) : (
+                  <span aria-hidden className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl bg-[var(--theme-soft)] text-[var(--theme-deep)]">
+                    {item.result.kind === "images" ? <ImageIcon size={22} /> : item.result.kind === "audio" ? <Music size={22} /> : <Film size={22} />}
+                  </span>
+                ))}
+            </label>
+            <div className="pl-8">
+              <ParseProgress
+                compact
+                platform={item.platform}
+                startedAt={item.startedAt}
+                finished={
+                  item.status === "done" || item.status === "error" || item.status === "cancelled"
+                    ? {
+                        ok: item.status === "done",
+                        elapsedMs: item.elapsedMs ?? 0,
+                        cancelled: item.cancelKind ?? undefined,
+                      }
+                    : null
+                }
+              />
+            </div>
+            {item.result?.ok && (
+              <div className="mt-3 flex flex-wrap gap-2 pl-8">
+                <button
+                  type="button"
+                  onClick={() => item.result && props.onOpen(item.result)}
+                  className="rounded-full bg-[var(--theme)] px-4 py-2 text-sm font-bold text-[var(--ink)]"
+                >
+                  查看详情
+                </button>
+                {item.result.videoUrl && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      item.result &&
+                      props.guardedDownload(
+                        item.result.videoUrl,
+                        mediaFilename({ platform: item.result.platform, author: item.result.author, title: item.result.title, fallback: "拾袋视频", url: item.result.videoUrl, fallbackExt: "mp4" }),
+                        "视频",
+                      )
+                    }
+                    className="flex items-center gap-1 rounded-full border-2 border-[var(--ink)] px-4 py-2 text-sm font-bold"
+                  >
+                    <Download size={14} aria-hidden /> 下载视频
+                  </button>
+                )}
+                {(item.result.videoUrl || item.result.musicUrl || item.result.images.length > 0) && (
+                  <button
+                    type="button"
+                    disabled={oneClickBusy}
+                    onClick={async () => {
+                      if (!item.result) return;
+                      const r = item.result;
+                      const shortTitle = (r.title || r.platform).slice(0, 18);
+                      setOneClickBusy(true);
+                      const onSteps = (steps: DownloadStep[]) =>
+                        setOneClickSteps(steps.map((s) => ({ ...s, label: `《${shortTitle}》${s.label}` })));
+                      const res =
+                        !r.videoUrl && r.images.length > 0
+                          ? await downloadImagesAndMusic(r, onSteps)
+                          : await downloadVideoAndAudio(r, onSteps);
+                      setOneClickBusy(false);
+                      props.showToast(
+                        res.failed
+                          ? "有一项没下成，看上方每项的原因和直链。"
+                          : !r.videoUrl && r.images.length > 0
+                            ? "图片和音乐都保存到手机啦。"
+                            : "视频和音频都保存到手机啦。",
+                      );
+                    }}
+                    className="flex items-center gap-1 rounded-full bg-[var(--ink)] px-4 py-2 text-sm font-bold text-white disabled:opacity-40"
+                  >
+                    <Download size={14} aria-hidden />{" "}
+                    {!item.result.videoUrl && item.result.images.length > 0 ? "一键图片+音乐" : "一键视频+音频"}
+                  </button>
+                )}
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+// ---------- 预览：视频播放 / 图集大图 ----------
+
+/** Inline player: cover as poster, tap to play/pause, native progress /
+ * volume / fullscreen controls. 平台防盗链多半认 Referer（抖音实测带外站
+ * Referer 返回 403、无 Referer 正常），所以加载前先把 referrerPolicy 设为
+ * no-referrer；个别浏览器不认这个属性时，再用 fetch（可指定 no-referrer）
+ * 把视频拉成本地 blob 播放。都失败才给出直链入口，不装黑框。 */
+function VideoPreview({ src, poster, onFail }: { src: string; poster: string; onFail?: () => void }) {
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [started, setStarted] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [blobUrl, setBlobUrl] = useState("");
+  const [blobLoading, setBlobLoading] = useState<string | null>(null);
+  const blobTriedRef = useRef(false);
+  const isHls = /\.m3u8(\?|$)/i.test(src);
+  const canPlayHls =
+    typeof document !== "undefined" &&
+    document.createElement("video").canPlayType("application/vnd.apple.mpegurl") !== "";
+  const [speed, setSpeed] = useState(1);
+  const failNotifiedRef = useRef(false);
+  useEffect(() => {
+    if (failed && !failNotifiedRef.current) {
+      failNotifiedRef.current = true;
+      onFail?.();
+    }
+  }, [failed, onFail]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    (v as HTMLVideoElement & { referrerPolicy?: string }).referrerPolicy = "no-referrer";
+    // 安卓 Chrome 不支持原生 HLS，用 hls.js（MSE）播 m3u8；Safari 走原生
+    if (isHls && !canPlayHls && !blobUrl) {
+      if (!Hls.isSupported()) {
+        setFailed(true);
+        return;
+      }
+      const hls = new Hls({ enableWorker: true });
+      hls.loadSource(src);
+      hls.attachMedia(v);
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (data.fatal) setFailed(true);
+      });
+      return () => hls.destroy();
+    }
+    v.src = blobUrl || src;
+    return () => {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+    };
+  }, [src, blobUrl, isHls, canPlayHls]);
+
+  async function loadViaBlob() {
+    if (blobTriedRef.current || isHls) {
+      setFailed(true);
+      return;
+    }
+    blobTriedRef.current = true;
+    setBlobLoading("直链被防盗链拦了，正在换个方式加载预览…");
+    try {
+      const res = await fetch(src, { referrerPolicy: "no-referrer" });
+      if (!res.ok || !res.body) throw new Error(String(res.status));
+      const total = Number(res.headers.get("content-length") ?? 0);
+      if (total > 120 * 1024 * 1024) throw new Error("too-large");
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          received += value.length;
+          if (received > 120 * 1024 * 1024) throw new Error("too-large");
+          setBlobLoading(
+            total > 0
+              ? `正在加载预览 ${Math.min(100, Math.round((received / total) * 100))}%`
+              : `正在加载预览 ${fmtBytes(received)}`,
+          );
+        }
+      }
+      const blob = new Blob(chunks as BlobPart[], {
+        type: res.headers.get("content-type") ?? "video/mp4",
+      });
+      if (blob.size === 0) throw new Error("empty");
+      setBlobUrl(URL.createObjectURL(blob));
+    } catch {
+      setFailed(true);
+    } finally {
+      setBlobLoading(null);
+    }
+  }
+
+  if (failed) {
+    return (
+      <div className="overflow-hidden rounded-3xl border-2 border-[var(--ink)] bg-white">
+        {poster && (
+          <img src={poster} alt="视频封面" referrerPolicy="no-referrer" className="max-h-[45vh] w-full object-cover" />
+        )}
+        <div className="p-4">
+          <p className="font-bold">这里播不了这条视频</p>
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            {isHls
+              ? "这条是 m3u8 流媒体，播放器没加载出来——可能被平台防盗链拦了，或直链过期了。重新解析一次，或打开原链接看。"
+              : "平台可能对直链做了防盗链，应用里加载不出来。可以打开直链看，或用下面的一键下载保存后再看。"}
+          </p>
+          <a
+            href={src}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--theme)] px-4 py-3 font-bold text-[var(--ink)]"
+          >
+            <Play size={17} aria-hidden /> 打开视频直链观看
+          </a>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative overflow-hidden rounded-3xl border-2 border-[var(--ink)] bg-black">
+      <video
+        ref={videoRef}
+        poster={poster || undefined}
+        controls
+        playsInline
+        preload="metadata"
+        aria-label="视频预览播放器"
+        className="max-h-[60vh] w-full object-contain"
+        onPlay={() => {
+          setPlaying(true);
+          setStarted(true);
+        }}
+        onPause={() => setPlaying(false)}
+        onError={() => void loadViaBlob()}
+        onClick={() => {
+          const v = videoRef.current;
+          if (!v) return;
+          if (v.paused) void v.play().catch(() => void loadViaBlob());
+          else v.pause();
+        }}
+      />
+      {blobLoading && (
+        <p className="absolute inset-x-0 bottom-0 bg-black/70 px-4 py-2 text-center text-sm font-bold text-white">
+          {blobLoading}
+        </p>
+      )}
+      {!playing && !started && !blobLoading && (
+        <button
+          type="button"
+          aria-label="播放视频"
+          onClick={() => videoRef.current?.play().catch(() => void loadViaBlob())}
+          className="absolute left-1/2 top-1/2 flex h-16 w-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-[var(--theme)] text-[var(--ink)] shadow-lg"
+        >
+          <Play size={30} aria-hidden className="ml-1" />
+        </button>
+      )}
+      <div className="flex flex-wrap items-center gap-1.5 bg-white px-3 py-2">
+        <span className="text-xs font-bold text-[var(--dim)]">倍速</span>
+        {[0.5, 1, 1.25, 1.5, 2].map((s) => (
+          <button
+            key={s}
+            type="button"
+            aria-label={`播放速度 ${s} 倍`}
+            aria-pressed={speed === s}
+            onClick={() => {
+              setSpeed(s);
+              if (videoRef.current) videoRef.current.playbackRate = s;
+            }}
+            className={`rounded-full px-2.5 py-1 text-xs font-bold ${
+              speed === s ? "bg-[var(--theme)] text-[var(--ink)]" : "bg-[var(--theme-soft)]"
+            }`}
+          >
+            {s}x
+          </button>
+        ))}
+        <button
+          type="button"
+          aria-label="全屏播放"
+          onClick={() => void videoRef.current?.requestFullscreen?.().catch(() => undefined)}
+          className="ml-auto rounded-full bg-[var(--theme-soft)] px-3 py-1 text-xs font-bold"
+        >
+          全屏
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** 图集大图预览：左右滑翻图，点图放大；多图时带计数和左右箭头。 */
+function GalleryPreview({
+  images,
+  onOpen,
+}: {
+  images: string[];
+  onOpen: (index: number) => void;
+}) {
+  const trackRef = useRef<HTMLDivElement>(null);
+  const [index, setIndex] = useState(0);
+  const go = (i: number) => {
+    const next = Math.min(images.length - 1, Math.max(0, i));
+    const track = trackRef.current;
+    if (track) track.scrollTo({ left: next * track.clientWidth, behavior: "smooth" });
+    setIndex(next);
+  };
+  return (
+    <div className="relative overflow-hidden rounded-3xl border-2 border-[var(--ink)] bg-white">
+      <div
+        ref={trackRef}
+        className="flex snap-x snap-mandatory overflow-x-auto"
+        aria-label={`图集预览，共 ${images.length} 张，左右滑动翻图`}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          if (el.clientWidth > 0) setIndex(Math.round(el.scrollLeft / el.clientWidth));
+        }}
+      >
+        {images.map((src, i) => (
+          <button
+            key={src + i}
+            type="button"
+            aria-label={`图集大图预览第 ${i + 1} 张，点击放大`}
+            onClick={() => onOpen(i)}
+            className="flex min-h-[260px] w-full shrink-0 snap-center items-center justify-center bg-[var(--theme-soft)]"
+          >
+            <img
+              src={src}
+              alt={`图集第 ${i + 1} 张大图`}
+              referrerPolicy="no-referrer"
+              className="max-h-[55vh] w-full object-contain"
+              onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
+            />
+          </button>
+        ))}
+      </div>
+      {images.length > 1 && (
+        <>
+          <span className="absolute right-3 top-3 rounded-full bg-black/60 px-2.5 py-0.5 text-xs font-bold text-white">
+            {index + 1} / {images.length}
+          </span>
+          {index > 0 && (
+            <button
+              type="button"
+              aria-label="上一张图"
+              onClick={() => go(index - 1)}
+              className="absolute left-2 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-white/90"
+            >
+              <ChevronLeft size={20} aria-hidden />
+            </button>
+          )}
+          {index < images.length - 1 && (
+            <button
+              type="button"
+              aria-label="下一张图"
+              onClick={() => go(index + 1)}
+              className="absolute right-2 top-1/2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-white/90"
+            >
+              <ChevronRight size={20} aria-hidden />
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Full-screen image viewer: swipe or tap arrows to move through the set. */
+function ImageLightbox(props: {
+  images: string[];
+  index: number;
+  onIndex: (i: number) => void;
+  onClose: () => void;
+  onDownload: (src: string, i: number) => void;
+}) {
+  const touchX = useRef<number | null>(null);
+  const { images, index } = props;
+  const src = images[index];
+  const go = (delta: number) =>
+    props.onIndex(Math.min(images.length - 1, Math.max(0, index + delta)));
+  if (!src) return null;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex flex-col bg-black/95"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`图集大图，第 ${index + 1} 张，共 ${images.length} 张`}
+      onTouchStart={(e) => (touchX.current = e.touches[0]?.clientX ?? null)}
+      onTouchEnd={(e) => {
+        const start = touchX.current;
+        const end = e.changedTouches[0]?.clientX;
+        touchX.current = null;
+        if (start === null || end === undefined) return;
+        if (start - end > 48) go(1);
+        else if (end - start > 48) go(-1);
+      }}
+    >
+      <div className="flex items-center justify-between px-4 pb-2 pt-safe text-white">
+        <span className="pt-3 text-sm font-bold">
+          {index + 1} / {images.length}
+        </span>
+        <button
+          type="button"
+          aria-label="关闭大图"
+          onClick={props.onClose}
+          className="mt-3 flex h-10 w-10 items-center justify-center rounded-full bg-white/15"
+        >
+          <X size={20} aria-hidden />
+        </button>
+      </div>
+      <div className="relative flex min-h-0 flex-1 items-center justify-center px-2">
+        <img
+          src={src}
+          alt={`图集第 ${index + 1} 张大图`}
+          referrerPolicy="no-referrer"
+          className="max-h-full max-w-full rounded-2xl object-contain"
+        />
+        {index > 0 && (
+          <button
+            type="button"
+            aria-label="上一张"
+            onClick={() => go(-1)}
+            className="absolute left-3 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/15 text-white"
+          >
+            <ChevronLeft size={24} aria-hidden />
+          </button>
+        )}
+        {index < images.length - 1 && (
+          <button
+            type="button"
+            aria-label="下一张"
+            onClick={() => go(1)}
+            className="absolute right-3 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full bg-white/15 text-white"
+          >
+            <ChevronRight size={24} aria-hidden />
+          </button>
+        )}
+      </div>
+      <div className="px-4 pb-safe pt-3">
+        <button
+          type="button"
+          onClick={() => props.onDownload(src, index)}
+          className="mb-4 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--theme)] px-4 py-3.5 font-bold text-[var(--ink)]"
+        >
+          <Download size={17} aria-hidden /> 保存这一张
+        </button>
+      </div>
+    </div>
+  );
+}
+
+
+/** Official embed player for platforms that expose no direct file
+ * (YouTube / Vimeo / Instagram / Spotify…): preview only, clearly labelled. */
+function EmbedPreview({ src, platform }: { src: string; platform: string }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <p className="rounded-3xl border-2 border-[var(--ink)] bg-white p-4 text-sm leading-relaxed text-[var(--dim)]">
+        {platform} 的官方播放器在这里加载不出来（可能被地区或嵌入限制拦了），打开原链接看吧。
+      </p>
+    );
+  }
+  return (
+    <div className="overflow-hidden rounded-3xl border-2 border-[var(--ink)] bg-black">
+      <iframe
+        src={src}
+        title={`${platform} 官方播放器预览`}
+        className="aspect-video w-full"
+        allow="accelerometer; autoplay; encrypted-media; gyroscope; picture-in-picture"
+        sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
+        allowFullScreen
+        referrerPolicy="strict-origin-when-cross-origin"
+        onError={() => setFailed(true)}
+      />
+      <p className="bg-white px-4 py-2 text-xs text-[var(--dim)]">
+        上面是 {platform} 官方播放器预览，能看但不是下载文件。
+      </p>
+    </div>
+  );
+}
+
+// ---------- 提取层格式列表（2.1） ----------
+
+type MediaFormat = ParseResult["formats"][number];
+
+function fmtBitrate(bps: number): string {
+  if (!bps) return "";
+  return bps >= 1_000_000 ? `${(bps / 1_000_000).toFixed(1).replace(/\.0$/, "")} Mbps` : `${Math.round(bps / 1000)} kbps`;
+}
+
+/** 格式列表：分辨率/码率/大小/编码一目了然，音画合一优先；
+ * 有直链的可播可下，没直链的（签名轨）如实标注走官方播放器。 */
+function FormatList(props: {
+  formats: MediaFormat[];
+  platform: string;
+  author: string;
+  title: string;
+  playingUrl: string;
+  onPlay: (url: string) => void;
+  guardedDownload: (url: string, filename: string, label: string) => void;
+}) {
+  if (!props.formats.length) return null;
+  const kindBadge = (f: MediaFormat) =>
+    f.kind === "av" ? "音画合一" : f.kind === "video" ? "纯视频" : "纯音频";
+  return (
+    <div aria-label="可选格式列表">
+      <p className="text-sm font-extrabold">
+        可选格式（{props.formats.length} 个）
+        <span className="ml-2 text-xs font-semibold text-[var(--dim)]">音画合一优先，分轨可单独下</span>
+      </p>
+      <ul className="mt-2 flex flex-col gap-2">
+        {props.formats.map((f) => {
+          const isPlaying = Boolean(f.url) && f.url === props.playingUrl;
+          const meta = [
+            f.width && f.height ? `${f.width}×${f.height}` : f.height ? `${f.height}p` : "",
+            fmtBitrate(f.bitrate),
+            f.size ? fmtBytes(f.size) : "",
+            f.codec,
+            f.ext.toUpperCase(),
+          ].filter(Boolean).join(" · ");
+          return (
+            <li
+              key={f.id}
+              className={`rounded-2xl border-2 p-3 ${isPlaying ? "border-[var(--ink)] bg-[var(--theme-soft)]" : "border-[var(--border)] bg-white"}`}
+            >
+              <p className="flex flex-wrap items-center gap-1.5">
+                <span className={`rounded-full px-2 py-0.5 text-xs font-extrabold ${f.kind === "av" ? "bg-[var(--success)] text-white" : "bg-[var(--theme-soft)] text-[var(--dim)]"}`}>
+                  {kindBadge(f)}
+                </span>
+                <span className="text-sm font-extrabold">{f.label}</span>
+                {!f.url && (
+                  <span className="rounded-full bg-neutral-200 px-2 py-0.5 text-xs font-bold text-neutral-600">无直链 · 官方播放器看</span>
+                )}
+                {isPlaying && <span className="text-xs font-extrabold text-[var(--success)]">正在播这个</span>}
+              </p>
+              {meta && <p className="mt-0.5 text-xs text-[var(--dim)]">{meta}</p>}
+              {f.note && <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">{f.note}</p>}
+              {f.url && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {f.kind !== "audio" && (
+                    <button
+                      type="button"
+                      aria-label={`播放格式 ${f.label}`}
+                      aria-pressed={isPlaying}
+                      onClick={() => props.onPlay(f.url)}
+                      className={`flex items-center gap-1 rounded-full px-4 py-2 text-sm font-extrabold ${isPlaying ? "bg-[var(--ink)] text-white" : "bg-[var(--theme)] text-[var(--ink)]"}`}
+                    >
+                      <Play size={14} aria-hidden /> {isPlaying ? "正在播" : "播放这个"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label={`下载格式 ${f.label}`}
+                    onClick={() =>
+                      props.guardedDownload(
+                        f.url,
+                        mediaFilename({
+                          platform: props.platform, author: props.author, title: props.title,
+                          fallback: "拾袋视频", url: f.url,
+                          fallbackExt: f.protocol === "m3u8" ? "m3u8" : f.ext,
+                          suffix: `_${f.label.replace(/[^\w\u4e00-\u9fa5]+/g, "")}`,
+                        }),
+                        f.label,
+                      )
+                    }
+                    className="flex items-center gap-1 rounded-full border-2 border-[var(--ink)] bg-white px-4 py-2 text-sm font-extrabold"
+                  >
+                    <Download size={14} aria-hidden /> {f.protocol === "m3u8" ? "下载播放列表" : "下载这个"}
+                  </button>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+// ---------- 背景音乐试听 ----------
+
+/** 背景音乐试听：应用版直链播放（no-referrer 过防盗链）；播不出来时
+ * 点「重新加载」换个地址再试，仍不行如实提示下载后听。 */
+function MusicPreview({ url }: { url: string; filename: string }) {
+  const [src, setSrc] = useState(url);
+  const [failed, setFailed] = useState(false);
+  const [status, setStatus] = useState("");
+  const metadataLoaded = useRef(false);
+
+  const reload = useCallback(() => {
+    const sep = url.includes("?") ? "&" : "?";
+    metadataLoaded.current = false;
+    setFailed(false);
+    setStatus("正在重新加载音乐…");
+    setSrc(`${url}${sep}_retry=${Date.now()}`);
+  }, [url]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (!metadataLoaded.current) {
+        setStatus("音乐加载有点慢，播不出来点下面「重新加载」，或直接下载保存后听。");
+      }
+    }, 6000);
+    return () => clearTimeout(timer);
+  }, [src]);
+
+  if (failed) {
+    return (
+      <p role="alert" className="pb-3 text-sm leading-relaxed text-[var(--dim)]">
+        音乐在这里试听不了（直链被防盗链拦了）。点上面的「下载」保存后再听，或复制直链到浏览器打开。{" "}
+        <button type="button" onClick={reload} className="font-bold text-[var(--theme-deep)] underline">
+          重新加载
+        </button>
+      </p>
+    );
+  }
+  return (
+    <div className="pb-3">
+      <audio
+        key={src}
+        ref={(el) => {
+          if (el) {
+            (el as HTMLAudioElement & { referrerPolicy?: string }).referrerPolicy = "no-referrer";
+          }
+        }}
+        src={src}
+        controls
+        preload="metadata"
+        aria-label="背景音乐试听"
+        className="w-full"
+        onLoadedMetadata={(e) => {
+          if (e.currentTarget.duration > 0) {
+            metadataLoaded.current = true;
+            setStatus("");
+          }
+        }}
+        onError={() => setFailed(true)}
+      />
+      {status && (
+        <p role="status" className="mt-1 text-sm text-[var(--dim)]">
+          {status}
+        </p>
+      )}
+      <button
+        type="button"
+        onClick={reload}
+        className="mt-1 text-sm font-bold text-[var(--theme-deep)] underline"
+      >
+        播不出声？点这里重新加载
+      </button>
+    </div>
+  );
+}
+
+// ---------- 视频信息详情 ----------
+
+function DetailSheet(props: {
+  result: ParseResult;
+  sessionCount: number;
+  todayCount: number;
+  totalCount: number;
+  onClose: () => void;
+  onReparse: () => void;
+  reparsing: boolean;
+  guardedDownload: (url: string, filename: string, label: string) => void;
+  copyText: (text: string, label: string) => void;
+  wifiOnly: boolean;
+  setConfirm: (c: { title: string; body: string; confirmLabel: string; action: () => void } | null) => void;
+  showToast: (msg: string) => void;
+}) {
+  const r = props.result;
+  const [oneClickSteps, setOneClickSteps] = useState<DownloadStep[]>([]);
+  const [oneClickBusy, setOneClickBusy] = useState(false);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [playingFormatUrl, setPlayingFormatUrl] = useState("");
+  const [preferEmbed, setPreferEmbed] = useState(false);
+
+  const isImages = r.kind === "images" || (!r.videoUrl && r.images.length > 0);
+  function oneClickDownload() {
+    const doIt = async () => {
+      setOneClickBusy(true);
+      const { saved, failed } = isImages
+        ? await downloadImagesAndMusic(r, setOneClickSteps)
+        : await downloadVideoAndAudio(r, setOneClickSteps);
+      setOneClickBusy(false);
+      props.showToast(
+        failed
+          ? "有一项没下成，看下面每项的原因和直链。"
+          : saved > 1
+              ? isImages
+                ? r.musicUrl
+                  ? "图片和背景音乐都保存到手机啦。"
+                  : "图片都保存到手机啦。"
+                : "视频和音频都保存到手机啦。"
+              : "已保存到手机。",
+      );
+    };
+    if (props.wifiOnly && onCellular()) {
+      props.setConfirm({
+        title: "现在是移动网络",
+        body: `你开了「仅 WiFi 下载」。一键下载${isImages ? "图片+音乐" : "视频+音频"}会走不少流量，确定要下吗？`,
+        confirmLabel: "用流量下载",
+        action: doIt,
+      });
+    } else {
+      doIt();
+    }
+  }
+  const isHls = /\.m3u8(\?|$)/i.test(r.videoUrl);
+  const statCells: Array<[string, number | null]> = [
+    ["点赞", r.stats.like],
+    ["评论", r.stats.comment],
+    ["收藏", r.stats.collect],
+    ["转发", r.stats.share],
+    ["推荐", r.stats.recommend],
+  ];
+  const hasStats = statCells.some(([, v]) => v !== null);
+
+  return (
+    <div
+      className="fixed inset-0 z-40 overflow-y-auto bg-black/50"
+      role="dialog"
+      aria-modal="true"
+      aria-label={isImages ? "图集信息" : r.kind === "audio" ? "音乐信息" : "视频信息"}
+    >
+      <div className="mx-auto min-h-full w-full max-w-2xl bg-[var(--bg)] px-4 pb-16 pt-safe">
+        <div className="flex items-center justify-between py-4">
+          <h2 className="text-2xl font-extrabold">
+            {isImages ? "图集信息" : r.kind === "audio" ? "音乐信息" : "视频信息"}
+          </h2>
+          <button
+            type="button"
+            aria-label={isImages ? "关闭图集信息" : "关闭视频信息"}
+            onClick={props.onClose}
+            className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-white"
+          >
+            <X size={20} aria-hidden />
+          </button>
+        </div>
+
+        {!r.ok ? (
+          <div className="flex flex-col gap-3">
+            {playingFormatUrl ? (
+              <VideoPreview
+                key={playingFormatUrl}
+                src={playingFormatUrl}
+                poster={r.cover}
+                onFail={() => {
+                  setPlayingFormatUrl("");
+                  props.showToast("这个格式直链播不了，已切回官方播放器。");
+                }}
+              />
+            ) : (
+              r.embedUrl && <EmbedPreview src={r.embedUrl} platform={r.platform} />
+            )}
+            {!r.embedUrl && r.cover && (
+              <img
+                src={r.cover}
+                alt="封面"
+                referrerPolicy="no-referrer"
+                className="max-h-[45vh] w-full rounded-3xl border-2 border-[var(--ink)] object-cover"
+                onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
+              />
+            )}
+            <section className="rounded-3xl border-2 border-[var(--ink)] bg-white p-5">
+              <p className="flex flex-wrap items-center gap-2 text-sm font-bold">
+                <span className="rounded-full bg-[var(--theme)] px-2 py-0.5">{r.platform}</span>
+                <span className="text-[var(--danger)]">没拿到可下载直链</span>
+                {r.author && <span>@{r.author}</span>}
+              </p>
+              {(r.desc || r.title) && (
+                <p className="mt-3 whitespace-pre-wrap leading-relaxed">{r.desc || r.title}</p>
+              )}
+              {r.note && <p className="mt-2 text-sm text-[var(--dim)]">{r.note}</p>}
+              <p className="mt-3 leading-relaxed text-[var(--dim)]">
+                {r.error || "没解析出来，换一条链接试试。"}
+              </p>
+              <p className="mt-3 break-all text-xs text-[var(--dim)]">{r.sourceUrl}</p>
+              {(r.formats?.length ?? 0) > 0 && (
+                <div className="mt-4 border-t border-[var(--border)] pt-3">
+                  <FormatList
+                    formats={r.formats}
+                    platform={r.platform}
+                    author={r.author}
+                    title={r.title}
+                    playingUrl={playingFormatUrl}
+                    onPlay={(url) => setPlayingFormatUrl(url)}
+                    guardedDownload={props.guardedDownload}
+                  />
+                </div>
+              )}
+              <div className="mt-5 flex flex-col gap-2">
+                <a
+                  href={r.finalUrl || r.sourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--theme)] px-4 py-3 font-bold text-[var(--ink)]"
+                >
+                  打开原链接
+                </a>
+                {(r.desc || r.title) && (
+                  <button
+                    type="button"
+                    onClick={() => props.copyText(r.desc || r.title, "文案")}
+                    className="flex w-full items-center justify-center gap-2 rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold"
+                  >
+                    <Copy size={16} aria-hidden /> 复制文案
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={props.onReparse}
+                  disabled={props.reparsing}
+                  className="w-full rounded-full bg-[var(--ink)] px-4 py-3 font-bold text-white disabled:opacity-50"
+                >
+                  {props.reparsing ? "重新解析中…" : "再试一次"}
+                </button>
+              </div>
+            </section>
+          </div>
+        ) : (
+          <>
+            {isImages && r.images.length > 0 ? (
+              <GalleryPreview images={r.images} onOpen={setLightboxIndex} />
+            ) : (
+              <>
+                {(() => {
+                  const direct = playingFormatUrl || r.videoUrl;
+                  const showDirect = Boolean(direct) && !preferEmbed &&
+                    !(!playingFormatUrl && /\.m3u8(\?|$)/i.test(direct) && r.embedUrl);
+                  return (
+                    <>
+                      {showDirect && (
+                        <div>
+                          <VideoPreview
+                            key={direct}
+                            src={direct}
+                            poster={r.cover}
+                            onFail={() => {
+                              if (r.embedUrl) setPreferEmbed(true);
+                            }}
+                          />
+                          {r.embedUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setPreferEmbed(true)}
+                              className="mt-2 w-full rounded-full border-2 border-[var(--border)] bg-white px-4 py-2 text-sm font-bold text-[var(--dim)]"
+                            >
+                              直链播不了？切官方播放器
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {!showDirect && r.embedUrl && (
+                        <EmbedPreview src={r.embedUrl} platform={r.platform} />
+                      )}
+                    </>
+                  );
+                })()}
+              </>
+            )}
+            {r.images.length > 1 && (
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                {r.images.slice(0, 9).map((src, i) => (
+                  <button
+                    key={src + i}
+                    type="button"
+                    aria-label={`查看图集第 ${i + 1} 张大图`}
+                    onClick={() => setLightboxIndex(i)}
+                    className="relative block"
+                  >
+                    <img
+                      src={src}
+                      alt={`图集第 ${i + 1} 张`}
+                      referrerPolicy="no-referrer"
+                      className="aspect-square w-full rounded-2xl border-2 border-[var(--ink)] object-cover"
+                      onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
+                    />
+                    {i === 8 && r.images.length > 9 && (
+                      <span className="absolute inset-0 flex items-center justify-center rounded-2xl bg-black/50 font-extrabold text-white">
+                        +{r.images.length - 9}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+            {!r.videoUrl && r.images.length === 0 && r.cover && (
+              <img src={r.cover} alt="封面" referrerPolicy="no-referrer" className="max-h-[50vh] w-full rounded-3xl border-2 border-[var(--ink)] object-cover" />
+            )}
+
+            <section className="mt-4 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
+              <p className="flex flex-wrap items-center gap-2 text-xs font-bold">
+                <span className="rounded-full bg-[var(--theme)] px-2 py-0.5">{r.platform}</span>
+                <span className="text-[var(--success)]">解析成功</span>
+                {r.author && <span className="text-sm">@{r.author}</span>}
+              </p>
+              <p className="mt-2 whitespace-pre-wrap leading-relaxed">{r.desc || r.title}</p>
+              {r.note && (
+                <p className="mt-2 rounded-2xl bg-[var(--theme-soft)] px-3 py-2 text-sm leading-relaxed">
+                  {r.note}
+                </p>
+              )}
+
+              {(r.formats?.length ?? 0) > 0 && (
+                <div className="mt-4 border-t border-[var(--border)] pt-3">
+                  <FormatList
+                    formats={r.formats}
+                    platform={r.platform}
+                    author={r.author}
+                    title={r.title}
+                    playingUrl={preferEmbed ? "" : playingFormatUrl || r.videoUrl}
+                    onPlay={(url) => {
+                      setPlayingFormatUrl(url);
+                      setPreferEmbed(false);
+                    }}
+                    guardedDownload={props.guardedDownload}
+                  />
+                </div>
+              )}
+
+              {hasStats && (
+                <div className="mt-4 grid grid-cols-5 border-y border-[var(--border)] py-3 text-center">
+                  {statCells.map(([label, value]) => (
+                    <div key={label}>
+                      <p className="text-xs text-[var(--dim)]">{label}</p>
+                      <p className="mt-0.5 font-extrabold">{fmtCount(value)}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {(r.location || r.publishedAt) && (
+                <div className="mt-3 space-y-1.5 text-sm">
+                  {r.location && (
+                    <p>
+                      <span className="text-[var(--dim)]">发布地址：</span>
+                      {r.location}
+                    </p>
+                  )}
+                  {r.publishedAt && (
+                    <p>
+                      <span className="text-[var(--dim)]">发布时间：</span>
+                      {r.publishedAt}
+                    </p>
+                  )}
+                </div>
+              )}
+            </section>
+
+            <section className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
+              {(r.videoUrl || r.musicUrl || r.images.length > 0) && (
+                <div className="pb-3">
+                  <button
+                    type="button"
+                    onClick={oneClickDownload}
+                    disabled={oneClickBusy}
+                    className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-4 text-lg font-extrabold text-white disabled:opacity-50"
+                  >
+                    <Download size={20} aria-hidden />
+                    {oneClickBusy
+                      ? "正在下载…"
+                      : isImages
+                        ? `一键下载图片${r.musicUrl ? "+音乐" : ""}（${r.images.length} 张）`
+                        : r.videoUrl
+                          ? "一键下载视频+音频"
+                          : "一键下载音频"}
+                  </button>
+                  <p className="mt-2 text-center text-xs leading-relaxed text-[var(--dim)]">
+                    {isImages && r.musicUrl && "点一次，全部图片和背景音乐一起保存到手机。"}
+                    {isImages && !r.musicUrl && "点一次把全部图片保存到手机。"}
+                    {!isImages && r.videoUrl && r.musicUrl && "点一次，视频和背景音乐两个文件一起保存到手机。"}
+                    {!isImages && r.videoUrl && !r.musicUrl && "这条没有背景音乐直链，点一次保存视频，并从视频里提取音频一起保存。"}
+                    {!isImages && !r.videoUrl && r.musicUrl && "点一次把音频保存到手机。"}
+                    浏览器若问是否允许多个下载，选「允许」。
+                  </p>
+                  <DownloadSteps steps={oneClickSteps} />
+                </div>
+              )}
+              {r.videoUrl && (
+                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
+                  <span className="font-semibold">{isHls ? "视频（m3u8 流）" : "视频"}</span>
+                  <ThemeButton
+                    label="下载视频"
+                    icon={Download}
+                    onClick={() =>
+                      props.guardedDownload(
+                        r.videoUrl,
+                        mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "拾袋视频", url: r.videoUrl, fallbackExt: "mp4" }),
+                        "视频",
+                      )
+                    }
+                  />
+                </div>
+              )}
+              {r.musicUrl && (
+                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
+                  <span className="min-w-0">
+                    <span className="block font-semibold">背景音乐</span>
+                    {r.musicTitle && <span className="block truncate text-sm text-[var(--dim)]">{r.musicTitle}</span>}
+                  </span>
+                  <span className="flex shrink-0 gap-2">
+                    <ThemeButton label="复制" icon={Copy} onClick={() => props.copyText(r.musicUrl, "音乐直链")} />
+                    <ThemeButton
+                      label="下载"
+                      icon={Download}
+                      onClick={() =>
+                        props.guardedDownload(
+                          r.musicUrl,
+                          mediaFilename({ platform: r.platform, author: r.author, title: r.musicTitle || r.title, fallback: "背景音乐", url: r.musicUrl, fallbackExt: "mp3" }),
+                          "背景音乐",
+                        )
+                      }
+                    />
+                  </span>
+                </div>
+              )}
+              {r.musicUrl && (
+                <MusicPreview
+                  key={r.musicUrl}
+                  url={r.musicUrl}
+                  filename={mediaFilename({ platform: r.platform, author: r.author, title: r.musicTitle || r.title, fallback: "背景音乐", url: r.musicUrl, fallbackExt: "mp3" })}
+                />
+              )}
+              {!r.musicUrl && r.musicTitle && (
+                <div className="border-t border-[var(--border)] py-3">
+                  <span className="block font-semibold">背景音乐</span>
+                  <span className="block truncate text-sm text-[var(--dim)]">{r.musicTitle}</span>
+                  <span className="mt-1 block text-sm leading-relaxed text-[var(--dim)]">
+                    {r.videoUrl
+                      ? "平台没公开这首歌的直链，下不了原音乐；一键下载会从视频里提取音频。"
+                      : "平台没公开这首歌的直链，暂时下不了原音乐。"}
+                  </span>
+                </div>
+              )}
+              {r.cover && (
+                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
+                  <span className="flex items-center gap-3 font-semibold">
+                    {isImages ? "图集封面" : "视频封面"}
+                    <img
+                      src={r.cover}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="h-12 w-12 rounded-xl object-cover"
+                      onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
+                    />
+                  </span>
+                  <ThemeButton
+                    label="保存"
+                    icon={Download}
+                    onClick={() =>
+                      props.guardedDownload(r.cover, mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "封面", url: r.cover, fallbackExt: "jpg", suffix: "_封面" }), "封面")
+                    }
+                  />
+                </div>
+              )}
+              {r.images.length > 0 && (
+                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
+                  <span className="font-semibold">当前图集（{r.images.length} 张）</span>
+                  <span className="flex shrink-0 gap-2">
+                    <ThemeButton
+                      label="下载(图片)"
+                      icon={Download}
+                      onClick={async () => {
+                        const res = await downloadImagesAndMusic(
+                          { ...r, musicUrl: "" },
+                          setOneClickSteps,
+                        );
+                        props.showToast(
+                          res.failed
+                            ? `图片下完啦：${res.saved} 张已保存，${res.failed} 张没成功，看上方每项的原因和直链。`
+                            : `全部 ${res.saved} 张图片已保存到手机。`,
+                        );
+                      }}
+                    />
+                  </span>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => props.copyText(r.desc || r.title, "文案")}
+                className="mt-2 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--theme)] px-4 py-3.5 font-bold text-[var(--ink)]"
+              >
+                <Copy size={17} aria-hidden /> 复制文案
+              </button>
+              {r.videoUrl && (
+                <button
+                  type="button"
+                  onClick={() => props.copyText(r.videoUrl, "视频直链")}
+                  className="mt-2 w-full rounded-full border-2 border-[var(--ink)] px-4 py-3 font-bold"
+                >
+                  复制视频直链
+                </button>
+              )}
+            </section>
+
+            <section className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4 text-sm leading-loose text-[var(--dim)]">
+              <p>本次已解析 {props.sessionCount} 条</p>
+              <p>今天已解析 {props.todayCount} 条</p>
+              <p>一共解析了 {props.totalCount} 条</p>
+              <p className="text-xs">当前使用的数据源：公开页面直连 + 提取层格式接口</p>
+            </section>
+
+            <button
+              type="button"
+              onClick={props.onReparse}
+              disabled={props.reparsing}
+              className="mt-4 flex w-full items-center justify-center gap-2 rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold disabled:opacity-50"
+            >
+              <RefreshCw size={16} aria-hidden /> {props.reparsing ? "重新解析中…" : "重新解析这条"}
+            </button>
+          </>
+        )}
+      </div>
+      {lightboxIndex !== null && r.images.length > 0 && (
+        <ImageLightbox
+          images={r.images}
+          index={lightboxIndex}
+          onIndex={setLightboxIndex}
+          onClose={() => setLightboxIndex(null)}
+          onDownload={(src, i) =>
+            props.guardedDownload(src, mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "图集", url: src, fallbackExt: "jpg", suffix: `_${i + 1}` }), "图片")
+          }
+        />
+      )}
+    </div>
+  );
+}
+
+// ---------- 设置 ----------
+
+function SettingRow(props: {
+  icon: LucideIcon;
+  title: string;
+  desc: string;
+  right: React.ReactNode;
+}) {
+  const Icon = props.icon;
+  return (
+    <div className="flex items-start gap-3 py-4">
+      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border-2 border-[var(--ink)] bg-[var(--theme-soft)]">
+        <Icon size={19} aria-hidden />
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="font-bold">{props.title}</p>
+        <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">{props.desc}</p>
+      </div>
+      <div className="shrink-0 pt-1">{props.right}</div>
+    </div>
+  );
+}
+
+function SettingsTab(props: {
+  settings: Settings;
+  themeColor: string;
+  onPickTheme: (color: string) => void;
+  onChange: (next: Settings) => Promise<void>;
+  showToast: (msg: string) => void;
+  onClearAll: () => void;
+}) {
+  const s = props.settings;
+  const [checking, setChecking] = useState(false);
+  const hsl = hexToHsl(props.themeColor);
+  const sliderSat = hsl.s < 12 ? 75 : Math.round(hsl.s);
+
+  return (
+    <div>
+      <h2 className="text-2xl font-extrabold">设置</h2>
+
+      <h3 className="mt-5 flex items-center gap-1.5 text-base font-extrabold text-[var(--dim)]">
+        <Palette size={17} aria-hidden /> 主题色
+      </h3>
+      <section className="mt-2 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
+        <p className="text-sm leading-relaxed text-[var(--dim)]">
+          点一套预设，或拖滑杆任选颜色——按钮、标签、进度条、选中态会整套跟着换，选好自动保存，下次打开还是它。
+        </p>
+        <div className="mt-3 grid grid-cols-4 gap-2" role="group" aria-label="预设主题色">
+          {THEME_PRESETS.map((preset) => {
+            const selected = props.themeColor === preset.color;
+            const p = hexToHsl(preset.color);
+            return (
+              <button
+                key={preset.color}
+                type="button"
+                aria-label={`主题色 ${preset.name}`}
+                aria-pressed={selected}
+                onClick={() => props.onPickTheme(preset.color)}
+                className={`flex flex-col items-center gap-1.5 rounded-2xl border-2 px-1 py-2.5 ${
+                  selected ? "border-[var(--ink)] bg-[var(--theme-soft)]" : "border-[var(--border)] bg-white"
+                }`}
+              >
+                <span
+                  aria-hidden
+                  className="flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--ink)]"
+                  style={{
+                    background: `linear-gradient(135deg, ${hslToHex(p.h, p.s < 12 ? p.s : Math.min(85, Math.max(35, p.s)), 80)} 0 55%, ${preset.color} 55% 100%)`,
+                  }}
+                >
+                  {selected && <Check size={16} strokeWidth={3.5} aria-hidden />}
+                </span>
+                <span className="text-xs font-bold">{preset.name}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <label className="mt-4 block text-sm font-bold" htmlFor="theme-hue">
+          色相 <span className="font-normal text-[var(--dim)]">拖到喜欢的颜色</span>
+        </label>
+        <input
+          id="theme-hue"
+          type="range"
+          min={0}
+          max={360}
+          step={1}
+          value={Math.round(hsl.h)}
+          aria-label="主题色相"
+          onChange={(e) => props.onPickTheme(hslToHex(Number(e.target.value), sliderSat, 50))}
+          className="theme-range mt-1.5 w-full"
+          style={{
+            background:
+              "linear-gradient(to right,#f00 0%,#ff0 17%,#0f0 33%,#0ff 50%,#00f 67%,#f0f 83%,#f00 100%)",
+          }}
+        />
+        <label className="mt-3 block text-sm font-bold" htmlFor="theme-sat">
+          鲜艳度 <span className="font-normal text-[var(--dim)]">越左越淡，越右越浓</span>
+        </label>
+        <input
+          id="theme-sat"
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={Math.round(hsl.s)}
+          aria-label="主题鲜艳度"
+          onChange={(e) => props.onPickTheme(hslToHex(hsl.h, Number(e.target.value), 50))}
+          className="theme-range mt-1.5 w-full"
+          style={{
+            background: `linear-gradient(to right, ${hslToHex(hsl.h, 0, 50)}, ${hslToHex(hsl.h, 100, 50)})`,
+          }}
+        />
+
+        <div className="mt-4 flex items-center gap-3">
+          <label className="flex shrink-0 cursor-pointer items-center gap-2 rounded-full border-2 border-[var(--ink)] px-4 py-2 text-sm font-bold">
+            精确选色
+            <input
+              type="color"
+              value={props.themeColor}
+              aria-label="精确选主题色"
+              onChange={(e) => props.onPickTheme(e.target.value)}
+              className="h-7 w-9 cursor-pointer rounded-md border border-[var(--border)] bg-white p-0"
+            />
+          </label>
+          <span className="min-w-0 truncate text-sm tabular-nums text-[var(--dim)]">
+            当前主色 {props.themeColor.toUpperCase()}
+          </span>
+        </div>
+
+        <div aria-hidden className="mt-4 rounded-2xl bg-[var(--theme-soft)] p-3">
+          <div className="flex items-center gap-2">
+            <span className="rounded-full bg-[var(--theme)] px-2.5 py-0.5 text-xs font-extrabold text-[var(--ink)]">
+              抖音
+            </span>
+            <span className="text-sm font-bold">预览效果</span>
+            <span className="ml-auto rounded-full bg-[var(--theme)] px-4 py-1.5 text-sm font-bold text-[var(--ink)]">
+              下载视频
+            </span>
+          </div>
+          <span className="mt-3 block h-2.5 overflow-hidden rounded-full bg-white">
+            <span className="block h-full w-2/3 rounded-full bg-[var(--theme-deep)]" />
+          </span>
+        </div>
+      </section>
+
+      <h3 className="mt-6 text-base font-extrabold text-[var(--dim)]">后台下载</h3>
+      <section className="mt-2 divide-y divide-[var(--border)] rounded-3xl border-2 border-[var(--ink)] bg-white px-4">
+        <div className="py-4">
+          <p className="font-bold">后台继续下载</p>
+          <p className="mt-0.5 text-sm leading-relaxed text-[var(--dim)]">
+            下载在拾袋里直接保存到手机：应用带正确请求头直连下载，落盘到 Movies / Pictures / Music 的「拾袋」文件夹，不会跳到播放页让你点没反应的下载菜单。下载进度在页面底部卡片实时显示，批量下载逐条进行。
+          </p>
+        </div>
+        <SettingRow
+          icon={Wifi}
+          title="仅 WiFi 下载"
+          desc="开着时用移动网络下载会先问你一句，省流量。"
+          right={<Toggle label="仅 WiFi 下载" checked={s.wifiOnly} onChange={(v) => props.onChange({ ...s, wifiOnly: v })} />}
+        />
+        <SettingRow
+          icon={Bell}
+          title="下载通知"
+          desc="下载进度在拾袋页面底部的卡片里实时显示；系统通知由手机管，去手机设置里给拾袋打开通知即可。"
+          right={
+            <button
+              type="button"
+              onClick={() => props.showToast("在手机「设置 → 应用 → 拾袋 → 通知」里打开即可。")}
+              className="rounded-full border-2 border-[var(--ink)] px-4 py-2 text-sm font-bold"
+            >
+              怎么开
+            </button>
+          }
+        />
+        <SettingRow
+          icon={BatteryCharging}
+          title="电池优化白名单"
+          desc="有些手机会杀后台：把拾袋设为「不优化 / 允许后台运行」，锁屏下载更稳。拾袋自己改不了系统设置，按右边提示去手机设置里改。"
+          right={
+            <button
+              type="button"
+              onClick={() => props.showToast("手机「设置 → 电池 → 应用耗电管理 → 拾袋」选不优化。")}
+              className="rounded-full border-2 border-[var(--ink)] px-4 py-2 text-sm font-bold"
+            >
+              怎么设
+            </button>
+          }
+        />
+      </section>
+
+      <h3 className="mt-6 text-base font-extrabold text-[var(--dim)]">在线更新</h3>
+      <section className="mt-2 divide-y divide-[var(--border)] rounded-3xl border-2 border-[var(--ink)] bg-white px-4">
+        <SettingRow
+          icon={RefreshCw}
+          title="自动检查更新"
+          desc="打开拾袋时偶尔看一眼有没有新版，有的话弹窗提醒，不会偷偷下载。"
+          right={<Toggle label="自动检查更新" checked={s.autoUpdate} onChange={(v) => props.onChange({ ...s, autoUpdate: v })} />}
+        />
+        <div className="flex items-center justify-between py-4">
+          <p className="font-bold">检查更新</p>
+          <button
+            type="button"
+            disabled={checking}
+            onClick={() => {
+              setChecking(true);
+              setTimeout(() => {
+                setChecking(false);
+                props.showToast(`已是最新版本（${VERSION}）。`);
+              }, 700);
+            }}
+            className="rounded-full border-2 border-[var(--ink)] px-5 py-2 text-sm font-bold disabled:opacity-50"
+          >
+            {checking ? "检查中…" : "检查"}
+          </button>
+        </div>
+      </section>
+
+      <h3 className="mt-6 text-base font-extrabold text-[var(--dim)]">隐私</h3>
+      <section className="mt-2 rounded-3xl border-2 border-[var(--ink)] bg-white px-4">
+        <SettingRow
+          icon={ShieldCheck}
+          title="匿名使用统计"
+          desc="默认关。就算打开，这个版本也不会向外发送任何数据——开关只是先记下你的选择。解析记录只存在你自己的拾袋里。"
+          right={<Toggle label="匿名使用统计" checked={s.anonStats} onChange={(v) => props.onChange({ ...s, anonStats: v })} />}
+        />
+      </section>
+
+      <h3 className="mt-6 text-base font-extrabold text-[var(--dim)]">关于</h3>
+      <section className="mt-2 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
+        <p className="font-bold">支持的平台（2026-12-26 逐平台实测）</p>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          应用版不做影视剧集解析：爱奇艺/腾讯视频/优酷/芒果TV/搜狐的剧集链接粘进来会提示去空间版拾袋。会员/付费内容一律不绕，拾袋不破 DRM、不碰账号 Cookie。
+        </p>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          实测能下视频/图片/音乐：抖音（视频、图集+背景音乐）、快手（视频+音乐）、B站（视频）、网易云音乐、QQ音乐、AcFun（m3u8 流媒体）、TikTok（视频、多图帖+背景音乐）、YouTube（360p 音画合一）、X、Facebook、Instagram、Threads、Pinterest（原图）、Vimeo（多为 m3u8 流媒体）、Twitch 片段、Dailymotion（m3u8 流媒体）、Telegram。还有任意视频/图片/音乐直链文件。
+        </p>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          只能试听/预览：Spotify 只有 30 秒试听片段；SoundCloud 多数曲目不给音频直链，只能用官方播放器试听。Instagram 个别 Reel 公开页不给视频直链时只能下封面，结果里会注明。
+        </p>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          解析在手机本地直连平台公开页：小红书、B站、网易云、QQ音乐等以手机网络实测为准；被登录墙/地区/风控拦下时失败会说明原因，不会假装成功。
+        </p>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          通用解析尝试（未逐一实测，不保证）：知乎、西瓜/头条、皮皮虾、小宇宙、喜马拉雅、微信公众号、豆瓣、百度贴吧、Tumblr、LinkedIn、Snapchat、Rumble、Kick、Niconico、VK，以及带公开媒体的普通网页。
+        </p>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          全部自动识别、整段分享文本自动分解，不用选平台。只解析公开内容：私密帖子、登录墙、地区/年龄限制、付费或 DRM 内容拿不到直链时，拾袋会说明原因，能给官方播放器预览就给预览。Twitch 只下片段，直播和整场回放下不了。
+        </p>
+        <p className="mt-4 font-bold">隐私</p>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          解析只读取公开分享页面和平台公开接口，不收集账号、密码和 Cookie，不登录你的任何账号。少数平台（如 X）公开页不给内容时，会走公开嵌入接口兜底，只传帖子编号，并在结果里标注。历史、统计和设置都存在这台手机本地，不上传、不与空间版同步，清空前会先问你。保存的内容请仅供个人收藏，转载请尊重原作者。
+        </p>
+        <p className="mt-4 font-bold">解析超时与中断</p>
+        <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+          单条和批量每条解析最多等 75 秒：超时还没成功就自动取消并明确提示，不会一直试下去，可以重新解析。解析过程中有显眼的「中断解析」按钮，点一下立即停下当前和剩余的、恢复界面；被你中断的解析不会记进历史。
+        </p>
+        <p className="mt-4 font-bold">版本</p>
+        <p className="mt-1 text-sm text-[var(--dim)]">{VERSION} · 懒羊羊大王制作</p>
+        <details className="mt-4">
+          <summary className="cursor-pointer font-bold">免责声明</summary>
+          <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--dim)]">
+            {hasAndroid && Android ? Android.getDisclaimerText() : "《拾袋》使用须知与免责声明\n懒羊羊大王制作\n\n1. 本应用永久免费，无广告。"}
+          </p>
+        </details>
+        <button
+          type="button"
+          onClick={props.onClearAll}
+          className="mt-5 flex w-full items-center justify-center gap-2 rounded-full border-2 border-[var(--danger)] px-4 py-3 font-bold text-[var(--danger)]"
+        >
+          <Trash2 size={16} aria-hidden /> 清空全部数据
+        </button>
+      </section>
+
+      <p className="mt-6 flex items-center justify-center gap-1 text-center text-sm text-[var(--dim)]">
+        懒羊羊大王制作
+      </p>
+    </div>
+  );
+}

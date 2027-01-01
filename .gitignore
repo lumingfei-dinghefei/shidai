@@ -1,0 +1,28 @@
+# 签名密钥（绝对不要提交）
+*.keystore
+*.jks
+keystore.properties
+
+# 构建产物
+build/
+dist/
+*.apk
+*.aab
+*.idsig
+app/src/main/assets/js/bundle.js
+app/src/main/assets/js/bundle.css
+
+# 依赖与缓存
+node_modules/
+web/node_modules/
+.cache/
+*.log
+
+# 图标源图与生成物（仓库不含二进制图标，见 README）
+icon_source.*
+icon_preview.png
+
+# 同步记录与系统文件
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*
+.DS_Store
