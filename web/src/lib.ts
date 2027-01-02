@@ -109,6 +109,42 @@ export interface QueueItem {
   url: string;
   key: string;
   addedAt: number;
+  /** 上次解析失败的原因；成功出队，失败留队可重试/跳过。 */
+  failed?: string;
+}
+
+/** 队列按钮文案：1 条就直说解析这一条，多条才说一起解析（逐条）。 */
+export function queueParseLabel(count: number): string {
+  if (count <= 1) return "解析这一条";
+  return `一起解析 ${count} 条（逐条）`;
+}
+
+/** 逐条处理会话：total 本轮总数，index 当前第几条（1 起），
+ * pending 还没轮到的链接，currentUrl 当前条，failed 当前条是否解析失败。 */
+export interface QueueSession {
+  total: number;
+  index: number;
+  currentUrl: string;
+  pending: string[];
+  failed: boolean;
+}
+
+export function startQueueSession(urls: string[]): QueueSession | null {
+  if (!urls.length) return null;
+  return { total: urls.length, index: 1, currentUrl: urls[0]!, pending: urls.slice(1), failed: false };
+}
+
+/** 推进到下一条；没有下一条返回 null（本轮处理完）。 */
+export function advanceQueueSession(session: QueueSession): QueueSession | null {
+  const next = session.pending[0];
+  if (!next) return null;
+  return {
+    total: session.total,
+    index: session.index + 1,
+    currentUrl: next,
+    pending: session.pending.slice(1),
+    failed: false,
+  };
 }
 
 export function mergeQueue(
@@ -685,4 +721,16 @@ export function onCellular(): boolean {
   if (hasAndroid) return !isWifiNow();
   const conn = (navigator as Navigator & { connection?: { type?: string; effectiveType?: string } }).connection;
   return conn?.type === "cellular";
+}
+
+/** 队列防忘提醒节流：同一批队列 30 分钟内只提醒一次，内容变化或超时才再提醒。 */
+export function shouldRemindQueue(
+  queueUrls: string[],
+  last: { key: string; at: number } | null,
+  now = Date.now(),
+): boolean {
+  if (!queueUrls.length) return false;
+  if (!last) return true;
+  if (last.key !== queueUrls.join("\n")) return true;
+  return now - last.at >= 30 * 60 * 1000;
 }

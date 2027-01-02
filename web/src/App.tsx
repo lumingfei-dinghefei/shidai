@@ -39,11 +39,16 @@ import {
   fmtBytes,
   fmtCount,
   mediaFilename,
+  advanceQueueSession,
   mergeQueue,
   onCellular,
+  queueParseLabel,
+  shouldRemindQueue,
+  startQueueSession,
   platformOfUrl,
   type DownloadStep,
   type QueueItem,
+  type QueueSession,
 } from "./lib";
 
 type ParseResult = ApiResponse<typeof api, "parseOne">["result"];
@@ -69,7 +74,54 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 1.8";
+const VERSION = "拾袋应用版 1.9";
+
+// 更新日志：按版本倒序，以后每次发版往数组最前面加一条
+const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "1.9",
+    items: [
+      "队列逐条处理：多条链接一条一条解析，下载完点「处理下一条」自动打开下一条，可跳过，失败可重试不卡整队",
+      "待解析提醒：主页顶部提醒卡、首页数字角标、回前台轻提示，没解析的链接不再被忘掉",
+      "队列只有 1 条时按钮改「解析这一条」",
+      "设置页新增更新日志",
+    ],
+  },
+  {
+    version: "1.8",
+    items: [
+      "待解析队列自动收集：复制链接回拾袋自动入队，攒够一起解析",
+      "重复链接自动去重，解析过的不会再进队列",
+    ],
+  },
+  {
+    version: "1.7",
+    items: [
+      "历史去重：同一作品只留一条，显示解析过几次",
+      "图集折叠：多图默认只显前 6 张，可展开/收起；全选合并为一个切换按钮",
+      "详情页新链接提示：复制新链接回来可一键去解析",
+      "剪贴板多链接计数修复：紧贴的两条链接也能数全",
+    ],
+  },
+  {
+    version: "1.6",
+    items: [
+      "图集详情页便捷重做：大图网格、唯一主下载按钮、单张一键下载",
+      "勾选框改正圆，选中蓝底白勾",
+    ],
+  },
+  {
+    version: "1.5",
+    items: ["图集选择性下载：勾选要下的图，背景音乐可开关，只下选中的"],
+  },
+  {
+    version: "1.4",
+    items: [
+      "背景音乐提取修复：试听、下载、复制都可用",
+      "发布时间改北京时间格式，左上角换布袋图标",
+    ],
+  },
+];
 
 // ---------- 解析超时自动取消 + 手动中断 ----------
 // 单条/批量每条最多等 75 秒；到点自动取消，不再一直试。
@@ -575,6 +627,10 @@ export function App() {
       /* ignore */
     }
   }, [queue]);
+  // 逐条处理会话：多条时一条一条解析、进详情下载完再下一条
+  const [queueSession, setQueueSession] = useState<QueueSession | null>(null);
+  const queueSessionRef = useRef<QueueSession | null>(null);
+  queueSessionRef.current = queueSession;
   const [detail, setDetail] = useState<ParseResult | null>(null);
   const [batch, setBatch] = useState<BatchItem[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -682,7 +738,14 @@ export function App() {
   /** 单条解析：进度条从点击起跑，完成/失败先收尾到 100% 再打开结果；
    * 超过 75 秒自动取消，浮层「中断解析」可随时停下，不再一直试。 */
   const startSingleParse = useCallback(
-    (url: string, onSuccess?: () => void) => {
+    (
+      url: string,
+      callbacks?:
+        | (() => void)
+        | { onSuccess?: () => void; onFailure?: (reason: string) => void },
+    ) => {
+      const onSuccess = typeof callbacks === "function" ? callbacks : callbacks?.onSuccess;
+      const onFailure = typeof callbacks === "function" ? undefined : callbacks?.onFailure;
       // 上一条还在跑就先停掉它，别让两条结果串台
       if (singleControlRef.current && !singleControlRef.current.cancelled) {
         notifyServerCancel([singleJobIdRef.current]);
@@ -703,6 +766,7 @@ export function App() {
           recordParseDuration(data.result.platform, elapsedMs);
           setSessionCount((c) => c + 1);
           if (data.result.ok) onSuccess?.();
+          else onFailure?.(data.result.error || "没解析出来");
           invalidate();
           if (singleJobSeq.current !== seq) return;
           setSingleJob({
@@ -721,6 +785,7 @@ export function App() {
           const elapsedMs = Date.now() - startedAt;
           if (singleJobSeq.current !== seq) return;
           if (isCancelled(e)) {
+            onFailure?.(e.kind === "timeout" ? "解析超时" : "已中断解析");
             setSingleJob((prev) =>
               prev ? { ...prev, finished: { ok: false, elapsedMs, cancelled: e.kind } } : prev,
             );
@@ -740,6 +805,7 @@ export function App() {
             }, 6000);
             return;
           }
+          onFailure?.("解析请求没发出去，检查网络再试");
           setInputError("解析请求没发出去，检查网络再试。");
           setSingleJob((prev) =>
             prev ? { ...prev, finished: { ok: false, elapsedMs } } : prev,
@@ -773,8 +839,8 @@ export function App() {
         setQueue(merged.queue);
         showToast(
           merged.queue.length > 1
-            ? `已收集 ${merged.added.length} 条，队列共 ${merged.queue.length} 条，攒够点「一起解析」。`
-            : "已收集 1 条到待解析队列，再复制下一条回来继续收集，或直接一起解析。",
+            ? `已收集 ${merged.added.length} 条，队列共 ${merged.queue.length} 条，攒够点「一起解析（逐条）」。`
+            : "已收集 1 条到待解析队列，再复制下一条回来继续收集，或直接解析这一条。",
         );
       }
     } catch {
@@ -782,11 +848,35 @@ export function App() {
     }
   }, [showToast]);
 
+  const remindQueue = useCallback(() => {
+    const q = queueRef.current;
+    if (!q.length || queueSessionRef.current) return;
+    const key = q.map((i) => i.url).join("\n");
+    const now = Date.now();
+    try {
+      const last = JSON.parse(localStorage.getItem("shidai-queue-remind") ?? "null") as
+        | { key: string; at: number }
+        | null;
+      if (!shouldRemindQueue(q.map((i) => i.url), last, now)) return;
+      localStorage.setItem("shidai-queue-remind", JSON.stringify({ key, at: now }));
+    } catch {
+      /* ignore */
+    }
+    showToast(`还有 ${q.length} 条链接没解析，别忘了——主页顶部就能立即解析。`);
+  }, [showToast]);
+
   useEffect(() => {
     peekClipboard();
-    const onFocus = () => peekClipboard();
+    remindQueue();
+    const onFocus = () => {
+      peekClipboard();
+      remindQueue();
+    };
     const onVisible = () => {
-      if (document.visibilityState === "visible") peekClipboard();
+      if (document.visibilityState === "visible") {
+        peekClipboard();
+        remindQueue();
+      }
     };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisible);
@@ -794,7 +884,7 @@ export function App() {
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [peekClipboard]);
+  }, [peekClipboard, remindQueue]);
 
   const clipKey = clipLinks.join("\n");
   // 剪贴板去重：已在历史里的同一作品不再提示「解析它」
@@ -981,30 +1071,71 @@ export function App() {
     runBatchParse(items);
   }
 
-  /** 一起解析队列：1 条走单条、多条走批量；解析成功的自动出队，失败的留着重试。 */
+  /** 队列逐条流程：1 条直接解析；多条一条一条来——解析第 1 条进详情，
+   * 下载完点「处理下一条」再解析下一条。成功出队，失败标记留队可重试/跳过。 */
+  function parseQueueItem(url: string) {
+    startSingleParse(url, {
+      onSuccess: () => {
+        setQueue((prev) => prev.filter((q) => q.url !== url));
+        setQueueSession((prev) =>
+          prev && prev.currentUrl === url ? { ...prev, failed: false } : prev,
+        );
+      },
+      onFailure: (reason) => {
+        setQueue((prev) => prev.map((q) => (q.url === url ? { ...q, failed: reason } : q)));
+        setQueueSession((prev) =>
+          prev && prev.currentUrl === url ? { ...prev, failed: true } : prev,
+        );
+      },
+    });
+  }
+
   function parseQueue() {
     const urls = queueRef.current.map((q) => q.url);
     if (!urls.length) return;
-    const removeDone = (url: string) =>
-      setQueue((prev) => prev.filter((q) => q.url !== url));
     setInputError("");
+    setTab("home");
     if (urls.length === 1) {
-      startSingleParse(urls[0]!, () => removeDone(urls[0]!));
+      setQueueSession(null);
+      parseQueueItem(urls[0]!);
       return;
     }
-    const items: BatchItem[] = urls.map((url) => ({
-      url,
-      platform: platformOfUrl(url),
-      selected: true,
-      status: "pending",
-      result: null,
-      startedAt: null,
-      elapsedMs: null,
-      cancelKind: null,
-    }));
-    setBatch(items);
-    setTab("batch");
-    runBatchParse(items, removeDone);
+    const session = startQueueSession(urls);
+    setQueueSession(session);
+    if (session) parseQueueItem(session.currentUrl);
+  }
+
+  /** 处理下一条 / 跳过当前条：有下一条就关详情解析它，没有就收尾回主页。 */
+  function advanceQueue() {
+    const session = queueSessionRef.current;
+    if (!session) return;
+    const next = advanceQueueSession(session);
+    setDetail(null);
+    if (!next) {
+      setQueueSession(null);
+      setTab("home");
+      const left = queueRef.current.length;
+      showToast(
+        left > 0
+          ? `这一轮处理完了，队列里还剩 ${left} 条（失败或跳过的），可以重试或清空。`
+          : "队列全部处理完，清空啦。",
+      );
+      return;
+    }
+    setQueueSession(next);
+    parseQueueItem(next.currentUrl);
+  }
+
+  /** 当前条解析失败时重试这一条。 */
+  function retryQueueItem() {
+    const session = queueSessionRef.current;
+    if (!session) return;
+    setQueue((prev) =>
+      prev.map((q) => (q.url === session.currentUrl ? { ...q, failed: undefined } : q)),
+    );
+    setQueueSession({ ...session, failed: false });
+    setDetail(null);
+    parseQueueItem(session.currentUrl);
   }
 
   // 应用版：分享直达（抖音等 App 分享 -> 拾袋）+ 安卓返回键
@@ -1114,6 +1245,25 @@ export function App() {
   return (
     <div className="bg-[var(--bg)] text-[var(--text)]">
       <main className="mx-auto w-full max-w-2xl px-4 pb-44 pt-4">
+        {queueSession && !detail && !singleParsing && (
+          <section aria-label="队列进度" className="mb-3 rounded-3xl border-2 border-[var(--ink)] bg-[var(--theme-soft)] p-4 shadow-[5px_5px_0_var(--theme)]">
+            <p className="text-sm font-extrabold">
+              队列 {queueSession.index}/{queueSession.total}
+              {queueSession.pending.length > 0 ? `，还有 ${queueSession.pending.length} 条待处理` : "，这是最后一条"}
+              {queueSession.failed && <span className="text-[var(--danger)]"> · 当前条解析失败</span>}
+            </p>
+            <div className="mt-3 flex gap-2">
+              {queueSession.failed && (
+                <button type="button" onClick={retryQueueItem} className="flex-1 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white">
+                  重试这一条
+                </button>
+              )}
+              <button type="button" onClick={advanceQueue} className="flex-1 rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold">
+                {queueSession.pending.length > 0 ? (queueSession.failed ? "跳过，处理下一条" : "处理下一条") : "完成，回主页"}
+              </button>
+            </div>
+          </section>
+        )}
         {tab === "home" && (
           <HomeTab
             input={input}
@@ -1234,6 +1384,18 @@ export function App() {
           wifiOnly={settings.wifiOnly}
           setConfirm={setConfirm}
           showToast={showToast}
+          queueBar={
+            queueSession
+              ? {
+                  index: queueSession.index,
+                  total: queueSession.total,
+                  remaining: queueSession.pending.length,
+                  failed: queueSession.failed,
+                  onNext: advanceQueue,
+                  onRetry: retryQueueItem,
+                }
+              : null
+          }
         />
       )}
 
@@ -1241,7 +1403,7 @@ export function App() {
         <div className="fixed inset-x-0 top-0 z-50 px-4 pt-safe" role="alertdialog" aria-label="检测到新链接">
           <div className="mx-auto mt-3 flex w-full max-w-2xl items-center gap-3 rounded-3xl border-2 border-[var(--ink)] bg-[var(--theme-soft)] p-4 shadow-[5px_5px_0_var(--theme)]">
             <p className="min-w-0 flex-1 text-sm font-bold">
-              检测到新链接{detailNewLinks.length > 1 ? `（${detailNewLinks.length} 条）` : `（${platformOfUrl(detailNewLinks[0] ?? "")}）`}，已加入待解析队列（共 {queue.length} 条），是否现在一起解析？
+              检测到新链接{detailNewLinks.length > 1 ? `（${detailNewLinks.length} 条）` : `（${platformOfUrl(detailNewLinks[0] ?? "")}）`}，已加入待解析队列（共 {queue.length} 条），是否现在逐条解析？
             </p>
             <button
               type="button"
@@ -1413,8 +1575,16 @@ export function App() {
                 tab === id ? "text-[var(--ink)]" : "text-[var(--dim)]"
               }`}
             >
-              <span className={`rounded-full px-4 py-1 transition-all duration-200 ${tab === id ? "scale-110 bg-[var(--theme)]" : "scale-100"}`}>
+              <span className={`relative rounded-full px-4 py-1 transition-all duration-200 ${tab === id ? "scale-110 bg-[var(--theme)]" : "scale-100"}`}>
                 <Icon size={20} aria-hidden />
+                {id === "home" && queue.length > 0 && (
+                  <span
+                    aria-label={`有 ${queue.length} 条链接待解析`}
+                    className="absolute -right-1 -top-1.5 flex h-5 min-w-5 items-center justify-center rounded-full border-2 border-white bg-[var(--danger)] px-1 text-[11px] font-extrabold leading-none text-white"
+                  >
+                    {queue.length}
+                  </span>
+                )}
               </span>
               {label}
               {id === "batch" && batch.length > 0 && <span className="sr-only">（{batch.length} 条）</span>}
@@ -1475,6 +1645,23 @@ function HomeTab(props: {
           <p className="mt-1 text-sm text-[var(--dim)]">好东西，拾进袋里</p>
         </div>
       </header>
+
+      {props.queue.length > 0 && (
+        <section aria-label="待解析提醒" className="mt-4 flex items-center gap-3 rounded-[28px] border-2 border-[var(--ink)] bg-[var(--theme)] p-4 shadow-[5px_5px_0_var(--ink)]">
+          <p className="min-w-0 flex-1 text-base font-extrabold text-[var(--ink)]">
+            还有 {props.queue.length} 条链接没解析
+            <span className="block text-xs font-semibold opacity-80">别忘了，点右边立刻开始{props.queue.length > 1 ? "逐条" : ""}解析。</span>
+          </p>
+          <button
+            type="button"
+            onClick={props.onParseQueue}
+            disabled={props.parsing}
+            className="shrink-0 whitespace-nowrap rounded-full bg-[var(--ink)] px-5 py-3 font-extrabold text-white disabled:opacity-35"
+          >
+            立即解析
+          </button>
+        </section>
+      )}
 
       <section className="mt-4 rounded-[28px] border-2 border-[var(--ink)] bg-white p-4 shadow-[5px_5px_0_var(--theme)]">
         <div className="flex items-center justify-between gap-2 px-1">
@@ -1624,7 +1811,7 @@ function HomeTab(props: {
             </button>
           </div>
           <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
-            复制一条回拾袋就自动收集一条，再复制下一条回来继续收集，攒够一起解析。系统只能读当前复制的这条、读不到输入法剪贴板历史，所以用收集的方式攒多条。
+            复制一条回拾袋就自动收集一条，再复制下一条回来继续收集；多条时逐条解析，下载完一条再处理下一条。系统只能读当前复制的这条、读不到输入法剪贴板历史，所以用收集的方式攒多条。
           </p>
           <ul className="mt-2.5 flex flex-col gap-1.5">
             {props.queue.map((q) => (
@@ -1632,7 +1819,10 @@ function HomeTab(props: {
                 <span className="shrink-0 rounded-full bg-[var(--theme)] px-2 py-0.5 font-extrabold text-[var(--ink)]">
                   {platformOfUrl(q.url)}
                 </span>
-                <span className="min-w-0 flex-1 truncate font-semibold text-[var(--ink)]">{q.url}</span>
+                <span className="min-w-0 flex-1 truncate font-semibold text-[var(--ink)]">
+                  {q.url}
+                  {q.failed && <span className="ml-1.5 font-extrabold text-[var(--danger)]">解析失败：{q.failed}</span>}
+                </span>
                 <button
                   type="button"
                   aria-label={`从队列移除：${q.url}`}
@@ -1650,7 +1840,7 @@ function HomeTab(props: {
             disabled={props.parsing}
             className="mt-3 w-full rounded-full bg-[var(--ink)] px-6 py-3.5 text-base font-extrabold text-white shadow-[4px_4px_0_var(--theme)] disabled:opacity-35 disabled:shadow-none"
           >
-            一起解析 {props.queue.length} 条
+            {queueParseLabel(props.queue.length)}
           </button>
         </section>
       )}
@@ -2770,8 +2960,17 @@ function DetailSheet(props: {
   wifiOnly: boolean;
   setConfirm: (c: { title: string; body: string; confirmLabel: string; action: () => void } | null) => void;
   showToast: (msg: string) => void;
+  queueBar: {
+    index: number;
+    total: number;
+    remaining: number;
+    failed: boolean;
+    onNext: () => void;
+    onRetry: () => void;
+  } | null;
 }) {
   const r = props.result;
+  const qb = props.queueBar;
   const [oneClickSteps, setOneClickSteps] = useState<DownloadStep[]>([]);
   const [oneClickBusy, setOneClickBusy] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
@@ -2871,6 +3070,44 @@ function DetailSheet(props: {
             <X size={20} aria-hidden />
           </button>
         </div>
+
+        {qb && (
+          <section aria-label="队列进度" className="mb-3 rounded-3xl border-2 border-[var(--ink)] bg-[var(--theme-soft)] p-4 shadow-[5px_5px_0_var(--theme)]">
+            <p className="text-sm font-extrabold">
+              队列 {qb.index}/{qb.total}
+              {qb.remaining > 0 ? `，还有 ${qb.remaining} 条待处理` : "，这是最后一条"}
+              {qb.failed && <span className="text-[var(--danger)]"> · 这一条解析失败</span>}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+              {qb.failed
+                ? "失败的不会卡住整队：可以重试这一条，或跳过先处理后面的，失败条目留在队列里。"
+                : "先把这一条下载弄好，弄完点「处理下一条」，自动解析并打开下一条。"}
+            </p>
+            <div className="mt-3 flex gap-2">
+              {qb.failed ? (
+                <>
+                  <button type="button" onClick={qb.onRetry} className="flex-1 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white">
+                    重试这一条
+                  </button>
+                  <button type="button" onClick={qb.onNext} className="flex-1 rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold">
+                    {qb.remaining > 0 ? "跳过，处理下一条" : "跳过，完成回主页"}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button type="button" onClick={qb.onNext} className="flex-1 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white">
+                    {qb.remaining > 0 ? "处理下一条" : "完成，回主页"}
+                  </button>
+                  {qb.remaining > 0 && (
+                    <button type="button" onClick={qb.onNext} className="rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold">
+                      跳过这条
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </section>
+        )}
 
         {!r.ok ? (
           <div className="flex flex-col gap-3">
@@ -3555,6 +3792,24 @@ function SettingsTab(props: {
         </p>
         <p className="mt-4 font-bold">版本</p>
         <p className="mt-1 text-sm text-[var(--dim)]">{VERSION} · 懒羊羊大王制作</p>
+        <p className="mt-4 font-bold">更新日志</p>
+        <div className="mt-2 flex flex-col gap-3">
+          {CHANGELOG.map((entry, i) => (
+            <div key={entry.version} className="rounded-2xl bg-[var(--theme-soft)] p-3">
+              <p className="flex items-center gap-2 text-sm font-extrabold">
+                {entry.version}
+                {i === 0 && (
+                  <span className="rounded-full bg-[var(--theme)] px-2 py-0.5 text-xs font-extrabold text-[var(--ink)]">当前</span>
+                )}
+              </p>
+              <ul className="mt-1.5 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--dim)]">
+                {entry.items.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
         <details className="mt-4">
           <summary className="cursor-pointer font-bold">免责声明</summary>
           <p className="mt-2 whitespace-pre-wrap text-sm leading-relaxed text-[var(--dim)]">
