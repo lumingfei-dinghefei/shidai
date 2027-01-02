@@ -241,13 +241,15 @@ public class QrLogin {
             + "function vis(e){var r=e.getBoundingClientRect();var st=getComputedStyle(e);"
             + "return r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden';}"
             + "function txt(e){return ((e.innerText||e.textContent||'')+'').replace(/\\s+/g,' ').trim();}"
-            + "var login=0,popup=0,qr=0,dialog=0,area='';"
+            + "var login=0,popup=0,qr=0,dialog=0,area='',dw=0;"
             + "var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li');"
             + "for(var i=0;i<els.length;i++){var e=els[i];if(!vis(e))continue;"
             + "var r=e.getBoundingClientRect(),t=txt(e);"
             + "if(t==='登录'&&r.top<320&&r.width>=20&&r.width<=300)login=1;"
             + "if(t==='扫码登录')popup=1;"
-            + "if(t==='验证码登录'||t==='密码登录'||t.indexOf('登录后免费')===0)dialog=1;"
+            + "if(t==='验证码登录'||t==='密码登录'||t.indexOf('登录后免费')===0){dialog=1;"
+            + "var p=e;for(var k=0;k<6&&p;k++){var pr=p.getBoundingClientRect();"
+            + "if(pr.width>dw&&pr.width<=innerWidth)dw=Math.round(pr.width);p=p.parentElement;}}"
             + "var am=t.match(/^\\+(\\d{1,4})$/);"
             + "if(am&&r.width<=160&&r.height<=80)area='+'+am[1];}"
             + "var imgs=document.querySelectorAll('img,canvas');"
@@ -256,7 +258,7 @@ public class QrLogin {
             + "if(ir.width>=50&&ir.width<=520&&ir.height>=50&&ir.height<=520"
             + "&&Math.abs(ir.width-ir.height)<=ir.width*0.2)qr++;}"
             + "return 'PAGE|'+document.readyState+'|'+login+'|'+popup+'|'+qr+'|'+location.pathname"
-            + "+'|'+dialog+'|'+area;"
+            + "+'|'+dialog+'|'+area+'|'+innerWidth+'|'+dw;"
             + "})()";
     static final String QR_RECT_JS = "(function(){"
             + "function vis(e){var r=e.getBoundingClientRect();var s=getComputedStyle(e);"
@@ -429,6 +431,15 @@ public class QrLogin {
         webView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public android.webkit.WebResourceResponse shouldInterceptRequest(
+                    WebView view, android.webkit.WebResourceRequest request) {
+                // 抖音：文档解析前注入桌面 viewport（width=1280），实际布局
+                // 才是桌面宽，登录弹窗才带左侧扫码二维码；加载后改 meta
+                // 不重排、仍是手机窄屏，只会给无扫码的窄版弹窗。
+                if (isDouyin()) return DouyinWeb.desktopDocumentResponse(request);
+                return null;
+            }
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 if (isDouyin()) DouyinWeb.applyDesktopViewport(view);
@@ -901,9 +912,11 @@ public class QrLogin {
         visualMode = on;
         panel.setVisibility(on ? View.GONE : View.VISIBLE);
         if (visualBar != null) visualBar.setVisibility(on ? View.VISIBLE : View.GONE);
+        // Via 浏览器式宽版：桌面布局 + 双指自由放大缩小 + 页面可点可操作
         webView.setClickable(on);
         webView.setFocusable(on);
         webView.setFocusableInTouchMode(on);
+        if (on) webView.requestFocus();
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) webView.getLayoutParams();
         lp.topMargin = on ? dp(150) : 0;
         webView.setLayoutParams(lp);
@@ -942,12 +955,27 @@ public class QrLogin {
         if (f.length < 6) return;
         String dialog = f.length > 6 ? f[6] : "0";
         String area = f.length > 7 ? f[7] : "";
+        String layoutW = f.length > 8 ? f[8] : "";
+        String dialogW = f.length > 9 ? f[9] : "";
         logDiag("页面实况:加载=" + f[1]
                 + " 登录按钮=" + ("1".equals(f[2]) ? "有" : "无")
                 + " 扫码弹窗=" + ("1".equals(f[3]) ? "有" : "无")
                 + " 登录弹窗=" + ("1".equals(dialog) ? "有" : "无")
                 + " 地区区号=" + (area.length() > 0 ? area : "未显示")
+                + " 布局宽=" + layoutW
+                + ("1".equals(dialog) ? " 弹窗宽=" + dialogW : "")
                 + " 方形图候选=" + f[4] + " 路径=" + f[5]);
+        // 窄屏诊断：+86 正常但布局宽还是手机窄屏 = 桌面 viewport 没生效，
+        // 抖音只给无扫码区的窄版弹窗（布局宽应为 1280）
+        if (isDouyin() && "1".equals(dialog) && !"1".equals(f[3])
+                && "+86".equals(area) && layoutW.length() > 0) {
+            try {
+                if (Integer.parseInt(layoutW) < 700) {
+                    logDiag("布局检测:实际布局宽只有 " + layoutW
+                            + "（手机窄屏），抖音按窄屏给无扫码弹窗；桌面布局应为 1280");
+                }
+            } catch (Exception ignored) { }
+        }
         // 地区检测：登录弹窗已出、没有扫码区、区号非 +86
         // = 当前 IP 在国外（VPN），抖音只给海外版验证码/密码登录，不给扫码二维码。
         if (isDouyin() && !qrFound && "1".equals(dialog) && !"1".equals(f[3])

@@ -17,7 +17,9 @@ import android.webkit.WebSettings;
 import android.webkit.WebStorage;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -33,6 +35,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -65,6 +68,85 @@ public class DouyinWeb {
         view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null);
     }
 
+    /**
+     * 真桌面布局：页面加载后再改 meta viewport，Chromium 不会因此重排，
+     * 实际布局宽仍是手机窄屏（innerWidth≈400），抖音按窄屏给无扫码区的
+     * 窄版登录弹窗（+86 也只有验证码/密码），浏览器电脑模式因布局宽
+     * ≈980 才给宽版扫码弹窗。所以在文档解析前拦截主文档，把 viewport
+     * 写成 width=1280 再交给 WebView，布局从一开始就是桌面宽，概览模式
+     * 再整页缩进一屏。只改 meta 一处；取文档失败/非 200/重定向一律
+     * 返回 null 放行原请求，绝不因拦截把页面弄坏。
+     */
+    static WebResourceResponse desktopDocumentResponse(WebResourceRequest request) {
+        try {
+            if (request == null || !request.isForMainFrame()) return null;
+            String url = String.valueOf(request.getUrl());
+            String host = request.getUrl().getHost();
+            if (host == null || !(host.equals("www.douyin.com")
+                    || host.equals("douyin.com"))) return null;
+            HttpURLConnection conn =
+                    (HttpURLConnection) new URL(url).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("User-Agent", DESKTOP_UA);
+            conn.setRequestProperty("Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
+            conn.setRequestProperty("Accept-Encoding", "identity");
+            String cookie = CookieManager.getInstance().getCookie(url);
+            if (cookie != null && cookie.length() > 0) {
+                conn.setRequestProperty("Cookie", cookie);
+            }
+            int status = conn.getResponseCode();
+            if (status != 200) { conn.disconnect(); return null; }
+            // 服务器下发的 Cookie（ttwid 等）照常落进本机 Cookie 存储
+            Map<String, List<String>> headers = conn.getHeaderFields();
+            if (headers != null) {
+                for (Map.Entry<String, List<String>> e : headers.entrySet()) {
+                    if (e.getKey() != null
+                            && e.getKey().equalsIgnoreCase("Set-Cookie")
+                            && e.getValue() != null) {
+                        for (String v : e.getValue()) {
+                            CookieManager.getInstance().setCookie(url, v);
+                        }
+                    }
+                }
+            }
+            InputStream in = conn.getInputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+                if (bos.size() > 12 * 1024 * 1024) break;
+            }
+            in.close();
+            conn.disconnect();
+            String html = new String(bos.toByteArray(), "UTF-8");
+            // 去掉页面自带的窄屏 viewport，再把桌面 viewport 插到 head 最前，
+            // 保证解析器第一时间按 1280 布局
+            html = html.replaceAll(
+                    "(?i)<meta[^>]*name\\s*=\\s*[\"']viewport[\"'][^>]*>", "");
+            String meta = "<meta name=\"viewport\" content=\"width=1280\">";
+            java.util.regex.Matcher head = java.util.regex.Pattern
+                    .compile("(?i)<head[^>]*>").matcher(html);
+            if (head.find()) {
+                html = html.substring(0, head.end()) + meta
+                        + html.substring(head.end());
+            } else {
+                html = meta + html;
+            }
+            Map<String, String> respHeaders = new HashMap<String, String>();
+            respHeaders.put("Cache-Control", "no-store");
+            return new WebResourceResponse("text/html", "UTF-8", 200, "OK",
+                    respHeaders,
+                    new ByteArrayInputStream(html.getBytes("UTF-8")));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private static final int MAX_SCANNED = 100;
     private static final long FETCH_TIMEOUT_MS = 30000;
     private static final long QUIET_FINISH_MS = 7000;
@@ -76,6 +158,12 @@ public class DouyinWeb {
 
     private LinearLayout loginContainer = null;
     private WebView loginWebView = null;
+    // 内置浏览器：桌面模式默认开（宽版布局出扫码二维码），可关
+    private boolean browserDesktopMode = true;
+    private EditText browserAddressBar = null;
+    private static final String MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 13; PEQM00) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36";
     private QrLogin qrLogin = null;
 
     // 评论抓取会话状态（拦截回调在后台线程，访问需 synchronized(this)）
@@ -204,13 +292,28 @@ public class DouyinWeb {
         });
         bar.addView(close);
 
-        TextView title = new TextView(activity);
-        title.setText("抖音登录");
-        title.setTextSize(16);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        title.setTextColor(Color.rgb(22, 35, 60));
-        bar.addView(title, new LinearLayout.LayoutParams(0,
+        // 内置浏览器地址栏：输网址回车打开，页面跳转自动更新
+        browserAddressBar = new EditText(activity);
+        browserAddressBar.setSingleLine(true);
+        browserAddressBar.setTextSize(13);
+        browserAddressBar.setHint("输入网址");
+        browserAddressBar.setImeOptions(EditorInfo.IME_ACTION_GO);
+        browserAddressBar.setText("https://www.douyin.com/jingxuan");
+        browserAddressBar.setOnEditorActionListener(
+                new TextView.OnEditorActionListener() {
+                    @Override
+                    public boolean onEditorAction(TextView v, int actionId,
+                                                  android.view.KeyEvent event) {
+                        String u = v.getText().toString().trim();
+                        if (u.length() == 0) return true;
+                        if (!u.startsWith("http://") && !u.startsWith("https://")) {
+                            u = "https://" + u;
+                        }
+                        if (loginWebView != null) loginWebView.loadUrl(u);
+                        return true;
+                    }
+                });
+        bar.addView(browserAddressBar, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         // 照网盘应用做法：网页里登录好，点「保存」把登录态存到手机本地
@@ -231,11 +334,56 @@ public class DouyinWeb {
         bar.addView(save);
         loginContainer.addView(bar);
 
+        // 内置浏览器工具栏：返回 / 刷新 / 桌面模式开关，页面双指自由缩放可点
+        LinearLayout tools = new LinearLayout(activity);
+        tools.setOrientation(LinearLayout.HORIZONTAL);
+        tools.setGravity(Gravity.CENTER_VERTICAL);
+        tools.setPadding(dp(10), dp(2), dp(10), dp(6));
+        tools.setBackgroundColor(Color.rgb(244, 248, 253));
+        Button back = new Button(activity);
+        back.setText("返回");
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (loginWebView != null && loginWebView.canGoBack()) {
+                    loginWebView.goBack();
+                } else {
+                    closeLogin(false);
+                }
+            }
+        });
+        tools.addView(back, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button refresh = new Button(activity);
+        refresh.setText("刷新");
+        refresh.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (loginWebView != null) loginWebView.reload();
+            }
+        });
+        tools.addView(refresh, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        final Button desktopToggle = new Button(activity);
+        desktopToggle.setText("桌面模式:开");
+        desktopToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                browserDesktopMode = !browserDesktopMode;
+                desktopToggle.setText(browserDesktopMode ? "桌面模式:开" : "桌面模式:关");
+                if (loginWebView != null) {
+                    loginWebView.getSettings().setUserAgentString(
+                            browserDesktopMode ? DESKTOP_UA : MOBILE_UA);
+                    loginWebView.reload();
+                }
+            }
+        });
+        tools.addView(desktopToggle, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f));
+        loginContainer.addView(tools);
+
         TextView hint = new TextView(activity);
-        hint.setText("在网页里扫码或验证码登录，登录好点右上角「保存」，登录态只存在这台手机，之后评论区图片带登录态。");
-        hint.setTextSize(13);
+        hint.setText("内置浏览器宽版：扫码或验证码登录，登录好点右上角「保存」，登录态只存在这台手机。双指可自由放大缩小。");
+        hint.setTextSize(12);
         hint.setTextColor(Color.rgb(70, 90, 120));
-        hint.setPadding(dp(14), dp(6), dp(14), dp(8));
+        hint.setPadding(dp(14), dp(2), dp(14), dp(6));
         hint.setBackgroundColor(Color.rgb(244, 248, 253));
         loginContainer.addView(hint);
 
@@ -244,15 +392,30 @@ public class DouyinWeb {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         loginWebView.setWebViewClient(new WebViewClient() {
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view,
+                                                              WebResourceRequest request) {
+                // 文档解析前注入桌面 viewport，弹窗才有扫码区（见 desktopDocumentResponse）
+                return browserDesktopMode ? desktopDocumentResponse(request) : null;
+            }
+
+            @Override
             public void onPageStarted(WebView view, String url,
                                       android.graphics.Bitmap favicon) {
-                applyDesktopViewport(view);
+                if (browserDesktopMode) applyDesktopViewport(view);
+                if (browserAddressBar != null && url != null
+                        && !browserAddressBar.hasFocus()) {
+                    browserAddressBar.setText(url);
+                }
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
-                applyDesktopViewport(view);
+                if (browserDesktopMode) applyDesktopViewport(view);
+                if (browserAddressBar != null && url != null
+                        && !browserAddressBar.hasFocus()) {
+                    browserAddressBar.setText(url);
+                }
                 // 没登录时帮点一下页面上的「登录」按钮，省得用户找
                 if (!isLoggedIn()) {
                     view.evaluateJavascript(
@@ -272,6 +435,7 @@ public class DouyinWeb {
     private void closeLogin(boolean checkDone) {
         CookieManager.getInstance().flush();
         boolean loggedIn = isLoggedIn();
+        browserAddressBar = null;
         if (loginContainer != null) {
             root.removeView(loginContainer);
             loginContainer = null;
