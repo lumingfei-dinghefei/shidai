@@ -204,7 +204,7 @@ public class DouyinWeb {
     /** 二维码登录：网页隐藏后台自动点登录，只显示拾袋二维码卡片。 */
     public void openQrLogin() {
         if (qrLogin == null) qrLogin = new QrLogin(activity, root);
-        qrLogin.open("抖音", "https://www.douyin.com/",
+        qrLogin.open("抖音", "https://www.douyin.com/passport/web/login/?aid=6383&app_name=douyin_web&device_platform=web&service=https%3A%2F%2Fwww.douyin.com",
                 new QrLogin.Checker() {
                     @Override public boolean isLoggedIn() { return DouyinWeb.this.isLoggedIn(); }
                 },

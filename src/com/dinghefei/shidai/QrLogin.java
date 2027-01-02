@@ -28,6 +28,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.ScrollView;
 import android.widget.Toast;
 
 import org.json.JSONTokener;
@@ -56,7 +57,10 @@ public class QrLogin {
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.6099.230 Safari/537.36";
-    private static final long QR_TIMEOUT_MS = 30000;
+    private static final long QR_TIMEOUT_MS = 45000;
+    private static final String MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 13; PEQM00) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36";
     private static final long QR_POLL_MS = 900;
     private static final long QR_REFRESH_POLL_MS = 3000;
 
@@ -145,19 +149,20 @@ public class QrLogin {
             + " +'&browser_name=Mozilla&browser_online=true&timezone_name=Asia%2FShanghai'"
             + " +'&service=https%3A%2F%2Fwww.douyin.com&is_vcd=1';"
             + "function getQr(){"
-            + " fetch('/passport/web/get_qrcode/?'+P,{credentials:'include'})"
-            + " .then(function(r){return r.json();})"
+            + " fetch('/passport/web/get_qrcode/?'+P,{credentials:'include',headers:{'Referer':location.href}})"
+            + " .then(function(r){lg('接口:get_qrcode HTTP '+r.status);return r.json();})"
             + " .then(function(j){"
             + "   var d=(j&&j.data)||{};"
-            + "   if(d.qrcode&&d.token){"
+            + "   lg('接口:get_qrcode error_code='+(d.error_code===undefined?'无':d.error_code)+(d.description?(' '+d.description):''));"
+            + "   if(d.qrcode&&d.token){lg('接口:拿到二维码');"
             + "     S.token=d.token;"
             + "     S.expire=Date.now()+((d.expire_time||60)*1000);"
             + "     S.data=(d.qrcode.indexOf('data:')===0)?d.qrcode:('data:image/png;base64,'+d.qrcode);"
             + "     S.state='found';"
             + "     poll();"
-            + "   }else{S.state='error';S.data='';}"
+            + "   }else{S.state='error';S.data='';S.err='error_code='+(d.error_code||'')+' '+(d.description||'');}"
             + " })"
-            + " .catch(function(){S.state='error';});"
+            + " .catch(function(e){S.state='error';S.err='网络异常 '+(e&&e.message||e);lg('接口:get_qrcode 网络异常');});"
             + "}"
             + "function poll(){"
             + " if(!S.running||!S.token)return;"
@@ -178,16 +183,17 @@ public class QrLogin {
             + "})()";
     static final String WEIBO_API_JS = "(function(){"
             + "if(window.__shidaiQrApi&&window.__shidaiQrApi.running)return;"
-            + "var S=window.__shidaiQrApi={running:true,state:'loading',data:'',qrid:''};"
+            + "var S=window.__shidaiQrApi={running:true,state:'loading',data:'',qrid:'',log:[],err:''};function lg(m){S.log.push(m);if(S.log.length>30)S.log.shift();}lg('接口:开始请求 qrcode/image size=300');"
             + "function csrf(){var m=document.cookie.match(/X-CSRF-TOKEN=([^;]+)/);return m?decodeURIComponent(m[1]):'';}"
             + "function getQr(){"
-            + " fetch('/sso/v2/qrcode/image?entry=miniblog&size=360',"
+            + " fetch('/sso/v2/qrcode/image?entry=miniblog&size=300',"
             + "   {credentials:'include',headers:{'X-Csrf-Token':csrf()}})"
-            + " .then(function(r){return r.json();})"
+            + " .then(function(r){lg('接口:qrcode/image HTTP '+r.status);return r.json();})"
             + " .then(function(j){"
             + "   var d=(j&&j.data)||{};"
-            + "   if(d.image&&d.qrid){S.qrid=d.qrid;S.data=d.image;S.state='found';poll();}"
-            + "   else{S.state='error';}"
+            + "   lg('接口:qrcode/image retcode='+(j&&j.retcode)+' '+((j&&j.msg)||''));"
+            + "   if(d.image&&d.qrid){lg('接口:拿到二维码');S.qrid=d.qrid;S.data=d.image;S.state='found';poll();}"
+            + "   else{S.state='error';S.err='retcode='+(j&&j.retcode)+' '+((j&&j.msg)||'');}"
             + " })"
             + " .catch(function(){S.state='error';});"
             + "}"
@@ -221,6 +227,11 @@ public class QrLogin {
             + "if(S.state==='verify')return 'STATUS|verify';"
             + "if(S.state==='expired')return 'STATUS|expired';"
             + "return 'STATE|'+S.state;})()";
+    static final String DIAG_JS = "(function(){var S=window.__shidaiQrApi;"
+            + "var out=['页面:'+location.host+location.pathname+' readyState='+document.readyState];"
+            + "if(S&&S.log)out=out.concat(S.log);"
+            + "if(S&&S.err)out.push('接口错误:'+S.err);"
+            + "return out.join('\\n');})()";
     static final String QR_RECT_JS = "(function(){"
             + "function vis(e){var r=e.getBoundingClientRect();var s=getComputedStyle(e);"
             + "return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';}"
@@ -280,6 +291,11 @@ public class QrLogin {
     private long lastCropMs = 0;
     private Runnable loginPoller = null;
     private Runnable qrPoller = null;
+    private TextView diagView = null;
+    private final StringBuilder diagLog = new StringBuilder();
+    private String lastDiag = "";
+    private boolean mobileUaTried = false;
+    private int pageFinishCount = 0;
 
     public QrLogin(Activity activity, FrameLayout root) {
         this.activity = activity;
@@ -312,6 +328,10 @@ public class QrLogin {
         this.apiInjected = false;
         this.qrStartMs = System.currentTimeMillis();
         this.lastCropMs = 0;
+        this.mobileUaTried = false;
+        this.pageFinishCount = 0;
+        this.lastDiag = "";
+        diagLog.setLength(0);
 
         container = new FrameLayout(activity);
         container.setBackgroundColor(Color.WHITE);
@@ -340,9 +360,29 @@ public class QrLogin {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                logDiag("页面:开始加载 " + hostPath(url));
+            }
+            @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
+                pageFinishCount++;
+                logDiag("页面:加载完成(" + pageFinishCount + ") " + hostPath(url));
                 injectApiRoute(view);
+            }
+            @Override
+            public void onReceivedError(WebView view, android.webkit.WebResourceRequest req,
+                                        android.webkit.WebResourceError err) {
+                if (req != null && req.isForMainFrame()) {
+                    logDiag("页面:加载失败 " + err.getErrorCode() + " " + err.getDescription());
+                }
+            }
+            @Override
+            public void onReceivedHttpError(WebView view, android.webkit.WebResourceRequest req,
+                                            android.webkit.WebResourceResponse resp) {
+                if (req != null && req.isForMainFrame()) {
+                    logDiag("页面:HTTP " + resp.getStatusCode() + " " + hostPath(String.valueOf(req.getUrl())));
+                }
             }
         });
         container.addView(webView);
@@ -383,7 +423,7 @@ public class QrLogin {
 
         FrameLayout qrBox = new FrameLayout(activity);
         qrBox.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(300)));
         progressBar = new ProgressBar(activity);
         FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(dp(48), dp(48));
         pp.gravity = Gravity.CENTER;
@@ -428,6 +468,20 @@ public class QrLogin {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(actions);
 
+        TextView diagTitle = new TextView(activity);
+        diagTitle.setText("诊断日志（出不来时截图这一块发给 EVA）");
+        diagTitle.setTextSize(12);
+        diagTitle.setTextColor(Color.rgb(120, 130, 145));
+        diagTitle.setPadding(dp(16), dp(6), dp(16), dp(2));
+        panel.addView(diagTitle);
+        diagView = new TextView(activity);
+        diagView.setTextSize(11);
+        diagView.setTextColor(Color.rgb(90, 100, 115));
+        diagView.setPadding(dp(16), dp(2), dp(16), dp(6));
+        ScrollView diagScroll = new ScrollView(activity);
+        diagScroll.addView(diagView);
+        panel.addView(diagScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(110)));
         fallbackButton = new Button(activity);
         fallbackButton.setText("二维码没出来，改用网页登录");
         fallbackButton.setVisibility(View.GONE);
@@ -443,6 +497,7 @@ public class QrLogin {
         container.addView(panel);
         root.addView(container);
         qrDeadline = System.currentTimeMillis() + QR_TIMEOUT_MS;
+        logDiag("开始:" + appName + " 桌面UA 直达 " + hostPath(url));
         webView.loadUrl(url);
         startQrPolling();
         startLoginPolling();
@@ -454,7 +509,18 @@ public class QrLogin {
         qrPoller = new Runnable() {
             @Override public void run() {
                 if (container == null || webView == null) return;
+                if (!qrFound && !mobileUaTried
+                        && System.currentTimeMillis() - qrStartMs > 14000) {
+                    mobileUaTried = true;
+                    apiInjected = false;
+                    logDiag("换路:桌面UA 14秒没出码，改移动UA重新加载");
+                    if (webView != null) {
+                        webView.getSettings().setUserAgentString(MOBILE_UA);
+                        webView.loadUrl(pageUrl);
+                    }
+                }
                 if (!qrFound && System.currentTimeMillis() > qrDeadline) {
+                    logDiag("结果:45秒超时仍没出码（看上面接口 error_code/页面状态）");
                     if (progressBar != null) progressBar.setVisibility(View.GONE);
                     if (statusView != null) {
                         statusView.setText("二维码没能自动出来，点刷新再试，或改用网页登录。");
@@ -466,6 +532,9 @@ public class QrLogin {
                     @Override public void onReceiveValue(String value) {
                         handleApiState(value);
                     }
+                });
+                webView.evaluateJavascript(DIAG_JS, new ValueCallback<String>() {
+                    @Override public void onReceiveValue(String value) { handleDiag(value); }
                 });
                 webView.evaluateJavascript(QR_JS, new ValueCallback<String>() {
                     @Override public void onReceiveValue(String value) {
@@ -520,6 +589,7 @@ public class QrLogin {
                 downloadQr(data);
             }
         } else if (result.startsWith("CLICKED|")) {
+            logDiag("页面:已自动点击「" + result.substring(8) + "」");
             if (!qrFound && statusView != null) {
                 statusView.setText("正在生成二维码…");
             }
@@ -557,6 +627,7 @@ public class QrLogin {
     }
 
     private void showQr(Bitmap bmp) {
+        if (!qrFound) logDiag("结果:二维码已显示 " + bmp.getWidth() + "x" + bmp.getHeight());
         qrBitmap = bmp;
         qrFound = true;
         if (qrImageView != null) {
@@ -587,9 +658,14 @@ public class QrLogin {
         if (statusView != null) statusView.setText("正在生成二维码…");
         qrDeadline = System.currentTimeMillis() + QR_TIMEOUT_MS;
         apiInjected = false;
+        mobileUaTried = false;
         qrStartMs = System.currentTimeMillis();
         lastCropMs = 0;
-        if (webView != null) webView.reload();
+        logDiag("刷新:桌面UA重新加载");
+        if (webView != null) {
+            webView.getSettings().setUserAgentString(DESKTOP_UA);
+            webView.loadUrl(pageUrl);
+        }
         startQrPolling();
     }
 
@@ -648,7 +724,8 @@ public class QrLogin {
         } catch (Exception e) {
             return;
         }
-        if (!result.startsWith("RECT|")) return;
+        if (!result.startsWith("RECT|")) { logDiag("截图:没定位到弹窗二维码区域"); return; }
+        logDiag("截图:定位到二维码区域，裁剪中");
         String[] parts = result.split("\\|");
         if (parts.length < 7) return;
         try {
@@ -671,7 +748,8 @@ public class QrLogin {
             if (cw < 80 || ch < 80) { full.recycle(); return; }
             Bitmap crop = Bitmap.createBitmap(full, cx, cy, cw, ch);
             full.recycle();
-            if (!looksLikeQr(crop)) { crop.recycle(); return; }
+            if (!looksLikeQr(crop)) { logDiag("截图:裁剪图不像二维码，已丢弃"); crop.recycle(); return; }
+            logDiag("截图:裁剪成功");
             qrDataKey = "crop:" + System.currentTimeMillis();
             showQr(crop);
         } catch (Exception ignored) { }
@@ -692,6 +770,41 @@ public class QrLogin {
             }
         }
         return total > 0 && dark > total * 0.08 && light > total * 0.25;
+    }
+
+    // ---------- 诊断日志 ----------
+    private static String hostPath(String url) {
+        if (url == null) return "";
+        try {
+            java.net.URI u = new java.net.URI(url);
+            return u.getHost() + (u.getPath() == null ? "" : u.getPath());
+        } catch (Exception e) { return url.length() > 60 ? url.substring(0, 60) : url; }
+    }
+
+    private void logDiag(String line) {
+        if (line == null || line.length() == 0) return;
+        long sec = Math.max(0, (System.currentTimeMillis() - qrStartMs) / 1000);
+        String entry = "[" + sec + "s] " + line;
+        if (diagLog.indexOf(entry) >= 0) return;
+        if (diagLog.length() > 0) diagLog.append("\n");
+        diagLog.append(entry);
+        if (diagView != null) diagView.setText(diagLog.toString());
+    }
+
+    private void handleDiag(String value) {
+        if (container == null || value == null) return;
+        String result;
+        try {
+            Object parsed = new JSONTokener(value).nextValue();
+            result = parsed == null ? "" : String.valueOf(parsed);
+        } catch (Exception e) { return; }
+        if (result.equals(lastDiag)) return;
+        lastDiag = result;
+        String[] lines = result.split("\n");
+        for (String line : lines) {
+            if (line.startsWith("页面:") && line.contains("readyState")) continue;
+            logDiag(line);
+        }
     }
 
     // ---------- 登录状态检测 ----------
@@ -793,6 +906,7 @@ public class QrLogin {
         progressBar = null;
         saveButton = null;
         fallbackButton = null;
+        diagView = null;
         qrBitmap = null;
         if (checkDone) {
             Toast.makeText(activity,
@@ -830,6 +944,7 @@ public class QrLogin {
         progressBar = null;
         saveButton = null;
         fallbackButton = null;
+        diagView = null;
         qrBitmap = null;
         done = null;
         checker = null;

@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 2.8";
+const VERSION = "拾袋应用版 2.9";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "2.9",
+    items: [
+      "二维码登录深度诊断：卡片下方显示每一步状态日志（页面加载、接口返回码与 error_code、自动点击、截图裁剪结果），出不来时截图日志就能定位原因",
+      "换路取码：抖音直达 passport 登录页（不再首页点登录），桌面 UA 14 秒没出码自动换移动 UA 重试；修复微博二维码 size 参数错误（360 无效改 300）",
+    ],
+  },
   {
     version: "2.8",
     items: [
