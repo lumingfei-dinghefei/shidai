@@ -316,7 +316,7 @@ export function douyinCommentImages(awemeId: string, kind: string): Promise<unkn
       if (douyinCommentWaiters.delete(cbId)) {
         resolve({ error: "扫抖音评论超时了，再试一次", images: [], scanned: 0, total: -1, note: "" });
       }
-    }, 45_000);
+    }, 75_000);
     douyinCommentWaiters.set(cbId, (v) => {
       clearTimeout(timer);
       resolve(v);
@@ -420,7 +420,7 @@ export function weiboCommentImages(ref: string): Promise<unknown> {
       if (weiboCommentWaiters.delete(cbId)) {
         resolve({ error: "扫微博评论超时了，再试一次", images: [], scanned: 0, total: -1, note: "" });
       }
-    }, 45_000);
+    }, 75_000);
     weiboCommentWaiters.set(cbId, (v) => {
       clearTimeout(timer);
       resolve(v);

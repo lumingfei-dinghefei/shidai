@@ -46,9 +46,10 @@ import java.util.Set;
  *   本地（SharedPreferences 私有存储 + WebView Cookie 存储），之后评论区图片
  *   带登录态；App 重启时自动恢复。Cookie 值不上传、不回传给 JS 层
  *   （JS 只拿到「是否已登录」），退出登录一并清除。
- * - 取评论图：用户主动点时，后台隐藏 WebView 打开作品页，让页面自己的 JS
- *   签名请求评论接口，拦截 /aweme/v1/web/comment/list 响应提取
- *   image_list / sticker。一次只扫一条作品、约 100 条评论，超时即停。
+ * - 取评论图（4.4 用户思路）：用户主动点时，用已登录抖音的可见全屏
+ *   WebView 打开作品页，自动点评论入口、滚动评论，拦截评论接口响应
+ *   提取 image_list / sticker，并从 DOM 提取已渲染的带图评论。
+ *   一次只扫一条作品、约 100 条评论，扫完自动返回专页。
  * - 退出：清掉抖音域名 Cookie 与站点存储。
  */
 public class DouyinWeb {
@@ -309,8 +310,8 @@ public class DouyinWeb {
     }
 
     private static final int MAX_SCANNED = 100;
-    private static final long FETCH_TIMEOUT_MS = 30000;
-    private static final long QUIET_FINISH_MS = 10000;
+    private static final long FETCH_TIMEOUT_MS = 60000;
+    private static final long QUIET_FINISH_MS = 8000;
 
     private final Activity activity;
     private final FrameLayout root;
@@ -329,6 +330,12 @@ public class DouyinWeb {
 
     // 评论抓取会话状态（拦截回调在后台线程，访问需 synchronized(this)）
     private WebView hiddenWebView = null;
+    private LinearLayout fetchContainer = null;
+    private TextView fetchStatus = null;
+    private boolean fetchCancelled = false;
+    private boolean commentClicked = false;
+    private long lastDomAt = 0;
+    private String fetchPageState = "";
     private String fetchCbId = null;
     private long fetchStartedAt = 0;
     private long lastResponseAt = 0;
@@ -671,6 +678,7 @@ public class DouyinWeb {
 
     /** 返回键先关登录层；返回 true 表示已处理。 */
     public boolean handleBack() {
+        if (fetchCbId != null) { cancelFetch(); return true; }
         if (qrLogin != null && qrLogin.handleBack()) return true;
         if (loginContainer != null) {
             closeLogin(false);
@@ -727,25 +735,75 @@ public class DouyinWeb {
         fetchCbId = cbId;
         fetchStartedAt = System.currentTimeMillis();
         lastResponseAt = 0;
+        lastDomAt = 0;
         gotResponse = false;
         hasMore = true;
         scanned = 0;
         total = -1;
         fetchError = "";
+        fetchCancelled = false;
+        commentClicked = false;
+        fetchPageState = "正在打开作品页";
         seenCids.clear();
         seenUrls.clear();
         while (fetchImages.length() > 0) fetchImages.remove(0);
 
+        // 4.4 新思路（用户提出）：不再用隐藏小窗扫评论——隐藏/几乎透明的
+        // WebView 页面常不真正渲染，评论区不触发加载、接口截不到。改走
+        // 已登录抖音的可见全屏页面：打开作品页，自动点评论入口，滚动
+        // 评论，拦截评论接口 + DOM 提取带图评论；全程可见，自动点不到
+        // 时用户可自己点评论图标，扫到后自动回拾袋评论图片专页。
+        fetchContainer = new LinearLayout(activity);
+        fetchContainer.setOrientation(LinearLayout.VERTICAL);
+        fetchContainer.setBackgroundColor(Color.WHITE);
+        fetchContainer.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout bar = new LinearLayout(activity);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(12), dp(8), dp(8), dp(8));
+        bar.setBackgroundColor(Color.rgb(244, 248, 253));
+        TextView title = new TextView(activity);
+        title.setText("抖音评论区图片");
+        title.setTextSize(16);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        bar.addView(title);
+        fetchStatus = new TextView(activity);
+        fetchStatus.setTextSize(12);
+        fetchStatus.setTextColor(Color.rgb(70, 90, 120));
+        fetchStatus.setPadding(dp(10), 0, dp(6), 0);
+        fetchStatus.setText("正在用已登录抖音打开作品页…");
+        bar.addView(fetchStatus, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button doneBtn = new Button(activity);
+        doneBtn.setText("完成");
+        doneBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        doneBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                synchronized (DouyinWeb.this) { finishFetch(); }
+            }
+        });
+        bar.addView(doneBtn);
+        Button cancelBtn = new Button(activity);
+        cancelBtn.setText("取消");
+        cancelBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { cancelFetch(); }
+        });
+        bar.addView(cancelBtn);
+        fetchContainer.addView(bar);
+
+        TextView hint = new TextView(activity);
+        hint.setText("拾袋会自动点开评论区并滚动扫带图评论，扫完自动返回；若评论区没自动打开，点一下页面上的评论图标即可。");
+        hint.setTextSize(12);
+        hint.setTextColor(Color.rgb(70, 90, 120));
+        hint.setPadding(dp(12), dp(2), dp(12), dp(6));
+        hint.setBackgroundColor(Color.rgb(244, 248, 253));
+        fetchContainer.addView(hint);
+
         hiddenWebView = makeWebView();
-        // 审查修复：此前 2x2dp 隐藏页视口太小，作品页评论区常不触发加载；
-        // 给真实尺寸（仍几乎透明、不可点），桌面布局下评论列表才会请求。
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(360), dp(640),
-                Gravity.BOTTOM | Gravity.END);
-        hiddenWebView.setLayoutParams(lp);
-        hiddenWebView.setAlpha(0.01f);
-        hiddenWebView.setClickable(false);
-        hiddenWebView.setFocusable(false);
-        hiddenWebView.setFocusableInTouchMode(false);
+        hiddenWebView.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         hiddenWebView.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view,
@@ -755,8 +813,6 @@ public class DouyinWeb {
                         || url.contains("/aweme/v1/web/comment/reply/list")) {
                     return interceptCommentRequest(url, request.getRequestHeaders());
                 }
-                // 审查修复：评论隐藏页此前没走桌面布局拦截，主文档仍是
-                // 手机窄屏、评论区形态不对；与登录页一样解析前注入 1280。
                 return desktopDocumentResponse(request);
             }
 
@@ -769,12 +825,15 @@ public class DouyinWeb {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                CookieManager.getInstance().flush();
                 applyDesktopViewport(view);
                 applyDesktopEnv(view);
-                scrollComments(view);
+                if (isLoggedIn()) saveLoginState();
+                driveCommentPage(view);
             }
         });
-        root.addView(hiddenWebView);
+        fetchContainer.addView(hiddenWebView);
+        root.addView(fetchContainer);
         String pageKind = "note".equals(kind) ? "note" : "video";
         hiddenWebView.loadUrl("https://www.douyin.com/" + pageKind + "/" + awemeId);
 
@@ -783,41 +842,140 @@ public class DouyinWeb {
                 synchronized (DouyinWeb.this) {
                     if (fetchCbId == null) return;
                     long now = System.currentTimeMillis();
+                    long lastActivity = Math.max(lastResponseAt, lastDomAt);
                     boolean done = scanned >= MAX_SCANNED
                             || (gotResponse && !hasMore)
-                            || (gotResponse && now - lastResponseAt > QUIET_FINISH_MS)
+                            || ((gotResponse || fetchImages.length() > 0)
+                                && lastActivity > 0
+                                && now - lastActivity > QUIET_FINISH_MS)
                             || now - fetchStartedAt > FETCH_TIMEOUT_MS;
                     if (done) {
                         finishFetch();
                         return;
                     }
+                    updateFetchStatus();
                 }
-                if (hiddenWebView != null) scrollComments(hiddenWebView);
+                if (hiddenWebView != null) driveCommentPage(hiddenWebView);
                 mainHandler.postDelayed(this, 1200);
             }
         };
         mainHandler.postDelayed(fetchTicker, 1200);
     }
 
-    private void scrollComments(WebView view) {
-        view.evaluateJavascript(
-                "(function(){" +
-                "var sels=['[data-e2e=\"comment-list\"]','[class*=\"comment-mainContent\"]'," +
-                "'[class*=\"CommentList\"]','[class*=\"commentList\"]'];" +
-                "for(var s=0;s<sels.length;s++){var els=document.querySelectorAll(sels[s]);" +
-                "for(var i=0;i<els.length;i++){els[i].scrollTop=els[i].scrollHeight;}}" +
-                "var tabs=document.querySelectorAll('[data-e2e=\"feed-comment-icon\"],[data-e2e=\"comment-icon\"],button,div,span');" +
-                "for(var t=0;t<tabs.length;t++){var tt=(tabs[t].textContent||'').trim();" +
-                "if(tt==='全部评论'||tt==='评论'){try{tabs[t].click();}catch(e){}break;}}" +
-                "window.scrollTo(0,document.documentElement.scrollHeight);" +
-                "try{window.dispatchEvent(new Event('scroll'));}catch(e){}" +
-                "var all=document.querySelectorAll('div');" +
-                "for(var j=0;j<all.length;j++){var e=all[j];" +
-                "if(e.scrollHeight>e.clientHeight+200&&e.clientHeight>200){" +
-                "e.scrollTop=e.scrollHeight;}}" +
-                "return true;})()",
-                null);
+    private void updateFetchStatus() {
+        if (fetchStatus == null) return;
+        String state = fetchPageState.length() > 0 ? fetchPageState : "正在扫评论";
+        fetchStatus.setText(state + " · 已扫 " + scanned + " 条 · 找到 "
+                + fetchImages.length() + " 张");
     }
+
+    private void cancelFetch() {
+        synchronized (this) {
+            if (fetchCbId == null) return;
+            fetchCancelled = true;
+            finishFetch();
+        }
+    }
+
+    /**
+     * 驱动已登录作品页：自动点评论入口、滚动评论区，并从 DOM 提取带图
+     * 评论（接口拦截的补充，接口没给图片字段时靠页面上已渲染的图）。
+     * 页面状态（登录/验证/评论区是否打开）回写顶部状态行，用户看得见。
+     */
+    private void driveCommentPage(WebView view) {
+        view.evaluateJavascript(COMMENT_DRIVE_JS,
+                new android.webkit.ValueCallback<String>() {
+                    @Override public void onReceiveValue(String value) {
+                        handleDomResult(value);
+                    }
+                });
+    }
+
+    private synchronized void handleDomResult(String value) {
+        if (fetchCbId == null || value == null || value.length() < 2) return;
+        try {
+            // evaluateJavascript 回的是 JSON 编码字符串，解一层
+            String inner = new JSONArray("[" + value + "]").optString(0, "");
+            if (inner.length() == 0) return;
+            JSONObject o = new JSONObject(inner);
+            String state = o.optString("state", "");
+            if (state.length() > 0) fetchPageState = state;
+            if (o.optBoolean("clicked", false)) commentClicked = true;
+            JSONArray imgs = o.optJSONArray("images");
+            if (imgs != null) {
+                for (int i = 0; i < imgs.length(); i++) {
+                    JSONObject im = imgs.optJSONObject(i);
+                    if (im == null) continue;
+                    int before = fetchImages.length();
+                    addImage(im.optString("url", ""), im.optString("author", ""),
+                            im.optString("text", ""), 0);
+                    if (fetchImages.length() > before) {
+                        lastDomAt = System.currentTimeMillis();
+                    }
+                }
+            }
+            updateFetchStatus();
+        } catch (Exception ignored) { }
+    }
+
+    private static final String COMMENT_DRIVE_JS =
+            "(function(){try{"
+            + "var bodyText=(document.body&&document.body.innerText)||'';"
+            + "var list=document.querySelector('[data-e2e=\"comment-list\"]')"
+            + "||document.querySelector('[class*=\"comment-mainContent\"]')"
+            + "||document.querySelector('[class*=\"CommentList\"]')"
+            + "||document.querySelector('[class*=\"commentList\"]');"
+            // 评论区没打开就点评论入口：先找 data-e2e/aria/title，再找文字
+            + "var clicked=false;"
+            + "if(!list){"
+            + "var sels=['[data-e2e=\"feed-comment-icon\"]','[data-e2e=\"comment-icon\"]',"
+            + "'[data-e2e=\"video-comment\"]','[aria-label*=\"评论\"]','[title*=\"评论\"]'];"
+            + "for(var s=0;s<sels.length&&!clicked;s++){var el=document.querySelector(sels[s]);"
+            + "if(el){try{(el.closest('button,a,[role=button],div')||el).click();clicked=true;}catch(e){}}}"
+            + "if(!clicked){var els=document.querySelectorAll('button,a,div,span');"
+            + "for(var i=0;i<els.length;i++){var t=(els[i].textContent||'').trim();"
+            + "if(t==='全部评论'||t==='评论'||/^评论\\s*\\(?\\d/.test(t)){"
+            + "try{els[i].click();clicked=true;}catch(e){}break;}}}"
+            + "}"
+            // 滚动评论容器与页面，触发下一页评论请求
+            + "var scrolled=false;"
+            + "var containers=document.querySelectorAll('[data-e2e=\"comment-list\"],"
+            + "[class*=\"comment-mainContent\"],[class*=\"CommentList\"],[class*=\"commentList\"]');"
+            + "for(var c=0;c<containers.length;c++){var ce=containers[c];"
+            + "if(ce.scrollHeight>ce.clientHeight){ce.scrollTop=ce.scrollHeight;scrolled=true;}}"
+            + "var all=document.querySelectorAll('div');"
+            + "for(var j=0;j<all.length;j++){var e=all[j];"
+            + "if(e.scrollHeight>e.clientHeight+200&&e.clientHeight>300"
+            + "&&/comment/i.test(e.className||'')){e.scrollTop=e.scrollHeight;scrolled=true;}}"
+            + "window.scrollTo(0,document.documentElement.scrollHeight);"
+            + "try{window.dispatchEvent(new Event('scroll'));}catch(e){}"
+            // DOM 提取带图评论：只看评论区内的图，排除头像/小图标
+            + "var images=[];"
+            + "if(list){var imgs=list.querySelectorAll('img');"
+            + "for(var k=0;k<imgs.length&&images.length<80;k++){var im=imgs[k];"
+            + "var src=im.currentSrc||im.src||'';"
+            + "if(src.indexOf('http')!==0)continue;"
+            + "var cls=(im.className||'')+' '+((im.parentElement&&im.parentElement.className)||'');"
+            + "if(/avatar|Avatar/.test(cls)||/\\/avatar\\//.test(src))continue;"
+            + "var w=im.naturalWidth||im.width||0,h=im.naturalHeight||im.height||0;"
+            + "var rw=im.getBoundingClientRect().width;"
+            + "if((w>0&&w<60)||(rw>0&&rw<40))continue;"
+            + "var item=im;for(var up=0;up<6&&item.parentElement;up++){item=item.parentElement;"
+            + "if(/comment-item|CommentItem|commentItem/.test(item.className||''))break;}"
+            + "var txt=((item&&item.innerText)||'').replace(/\\s+/g,' ').trim();"
+            + "var author='';var text=txt;"
+            + "var nameEl=item?item.querySelector('[class*=\"name\"],[class*=\"Name\"],a'):null;"
+            + "if(nameEl)author=(nameEl.textContent||'').trim().slice(0,30);"
+            + "if(author&&text.indexOf(author)===0)text=text.slice(author.length).trim();"
+            + "images.push({url:src,author:author,text:text.slice(0,80)});}}"
+            + "var state;"
+            + "if(/登录双重验证|手机刷脸验证|安全验证|人脸验证/.test(bodyText))"
+            + "state='页面要验证，请在页面上完成验证';"
+            + "else if(list)state='评论区已打开，正在滚动扫带图评论';"
+            + "else if(clicked)state='已点评论入口，等评论区打开';"
+            + "else state='作品页已打开，没自动点到评论入口可自己点评论图标';"
+            + "return JSON.stringify({state:state,clicked:clicked,images:images});"
+            + "}catch(e){return JSON.stringify({state:'',clicked:false,images:[]});}})()";
 
     /** 后台线程：用页面自己的签名 URL + 本机 Cookie 取评论响应，解析后原样回给页面。 */
     private WebResourceResponse interceptCommentRequest(String url,
@@ -1010,13 +1168,16 @@ public class DouyinWeb {
             mainHandler.removeCallbacks(fetchTicker);
             fetchTicker = null;
         }
-        if (hiddenWebView != null) {
+        if (hiddenWebView != null || fetchContainer != null) {
             final WebView wv = hiddenWebView;
+            final LinearLayout container = fetchContainer;
             hiddenWebView = null;
+            fetchContainer = null;
+            fetchStatus = null;
             mainHandler.post(new Runnable() {
                 @Override public void run() {
-                    root.removeView(wv);
-                    wv.destroy();
+                    if (container != null) root.removeView(container);
+                    if (wv != null) wv.destroy();
                 }
             });
         }
@@ -1028,8 +1189,10 @@ public class DouyinWeb {
             o.put("scanned", scanned);
             o.put("total", total);
             String note = "";
-            if (!gotResponse) {
-                o.put("error", "没截到抖音评论请求：页面可能要求验证，或结构变了。"
+            if (fetchCancelled && fetchImages.length() == 0) {
+                o.put("error", "已取消扫评论。");
+            } else if (!gotResponse && fetchImages.length() == 0) {
+                o.put("error", "在已登录抖音作品页没扫到评论：评论区可能没打开，或页面要求验证。"
                         + "先在设置里打开抖音登录页确认能正常看评论，再回来重试。");
                 o.put("needLogin", !isLoggedIn());
             } else if (fetchError.length() > 0 && fetchImages.length() == 0 && scanned == 0) {
@@ -1051,8 +1214,12 @@ public class DouyinWeb {
     public void destroy() {
         if (qrLogin != null) { qrLogin.destroy(); qrLogin = null; }
         if (fetchTicker != null) mainHandler.removeCallbacks(fetchTicker);
+        if (fetchContainer != null) {
+            root.removeView(fetchContainer);
+            fetchContainer = null;
+            fetchStatus = null;
+        }
         if (hiddenWebView != null) {
-            root.removeView(hiddenWebView);
             hiddenWebView.destroy();
             hiddenWebView = null;
         }
