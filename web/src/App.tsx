@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 3.6";
+const VERSION = "拾袋应用版 3.7";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "3.7",
+    items: [
+      "抖音登录地区检测：VPN 开着、IP 在国外时，抖音登录弹窗只有验证码/密码登录、区号是 +1 等海外区号，不给扫码二维码（国内网络才有扫码登录）；现在检测到这种情况，卡片和诊断日志会明确提示「当前网络在国外，抖音不给扫码二维码，请关掉 VPN 后点刷新」，不再干等 60 秒",
+      "可视诊断日志新增登录弹窗与地区区号实况，亲眼能看出当前网络被抖音判成哪个地区",
+    ],
+  },
   {
     version: "3.6",
     items: [

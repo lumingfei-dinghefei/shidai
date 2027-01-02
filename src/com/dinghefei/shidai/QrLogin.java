@@ -236,23 +236,27 @@ public class QrLogin {
             + "if(S&&S.log)out=out.concat(S.log);"
             + "if(S&&S.err)out.push('接口错误:'+S.err);"
             + "return out.join('\\n');})()";
-    /** 可视诊断页面实况：加载状态/登录按钮/弹窗/二维码候选数，只报告不点击。 */
+    /** 可视诊断页面实况：加载/登录按钮/扫码弹窗/登录弹窗/区号/二维码候选，只报告不点击。 */
     static final String PAGE_STATE_JS = "(function(){"
             + "function vis(e){var r=e.getBoundingClientRect();var st=getComputedStyle(e);"
             + "return r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden';}"
             + "function txt(e){return ((e.innerText||e.textContent||'')+'').replace(/\\s+/g,' ').trim();}"
-            + "var login=0,popup=0,qr=0;"
+            + "var login=0,popup=0,qr=0,dialog=0,area='';"
             + "var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li');"
             + "for(var i=0;i<els.length;i++){var e=els[i];if(!vis(e))continue;"
             + "var r=e.getBoundingClientRect(),t=txt(e);"
             + "if(t==='登录'&&r.top<320&&r.width>=20&&r.width<=300)login=1;"
-            + "if(t==='扫码登录')popup=1;}"
+            + "if(t==='扫码登录')popup=1;"
+            + "if(t==='验证码登录'||t==='密码登录'||t.indexOf('登录后免费')===0)dialog=1;"
+            + "var am=t.match(/^\\+(\\d{1,4})$/);"
+            + "if(am&&r.width<=160&&r.height<=80)area='+'+am[1];}"
             + "var imgs=document.querySelectorAll('img,canvas');"
             + "for(var j=0;j<imgs.length;j++){var im=imgs[j];if(!vis(im))continue;"
             + "var ir=im.getBoundingClientRect();"
             + "if(ir.width>=50&&ir.width<=520&&ir.height>=50&&ir.height<=520"
             + "&&Math.abs(ir.width-ir.height)<=ir.width*0.2)qr++;}"
-            + "return 'PAGE|'+document.readyState+'|'+login+'|'+popup+'|'+qr+'|'+location.pathname;"
+            + "return 'PAGE|'+document.readyState+'|'+login+'|'+popup+'|'+qr+'|'+location.pathname"
+            + "+'|'+dialog+'|'+area;"
             + "})()";
     static final String QR_RECT_JS = "(function(){"
             + "function vis(e){var r=e.getBoundingClientRect();var s=getComputedStyle(e);"
@@ -340,6 +344,8 @@ public class QrLogin {
     private boolean douyinClickPending = false;
     private boolean popupLogged = false;
     private boolean cropFailLogged = false;
+    // 地区检测：弹窗只有验证码/密码且区号非 +86 = VPN 海外 IP，抖音不给扫码码
+    private String overseasAreaCode = "";
     private int pageFinishCount = 0;
 
     public QrLogin(Activity activity, FrameLayout root) {
@@ -384,6 +390,7 @@ public class QrLogin {
         this.douyinClickPending = false;
         this.popupLogged = false;
         this.cropFailLogged = false;
+        this.overseasAreaCode = "";
         this.pageFinishCount = 0;
         this.lastDiag = "";
         this.visualMode = false;
@@ -657,7 +664,10 @@ public class QrLogin {
                             : "结果:60秒超时仍没出码（看上面页面状态/接口 error_code）");
                     if (progressBar != null) progressBar.setVisibility(View.GONE);
                     if (statusView != null) {
-                        statusView.setText("二维码没能自动出来，点刷新再试，或改用网页登录。");
+                        statusView.setText(overseasAreaCode.length() > 0
+                                ? "当前网络在国外（区号" + overseasAreaCode
+                                    + "），抖音不给扫码二维码，请关掉 VPN 后点刷新"
+                                : "二维码没能自动出来，点刷新再试，或改用网页登录。");
                     }
                     if (fallbackButton != null) fallbackButton.setVisibility(View.VISIBLE);
                     return;
@@ -667,7 +677,7 @@ public class QrLogin {
                         // 页面稳 3 秒后首点；之后每 5 秒没弹窗补点，最多 3 次；
                         // 弹窗出现/已出码立刻停点。点击脚本本身也先查弹窗/二维码。
                         long nowClickMs = System.currentTimeMillis();
-                        boolean mayClick = !popupLogged && !qrFound
+                        boolean mayClick = !popupLogged && !qrFound && overseasAreaCode.length() == 0
                                 && douyinClickCount < 3 && !douyinClickPending
                                 && nowClickMs - douyinPageOpenedMs >= 3000
                                 && (douyinClickCount == 0
@@ -874,6 +884,7 @@ public class QrLogin {
         douyinClickPending = false;
         popupLogged = false;
         cropFailLogged = false;
+        overseasAreaCode = "";
         qrStartMs = System.currentTimeMillis();
         lastCropMs = 0;
         logDiag("刷新:桌面UA重新加载" + (isDouyin() ? "jingxuan页，页面稳了再点登录、没弹窗补点" : ""));
@@ -927,12 +938,36 @@ public class QrLogin {
         } catch (Exception e) { return; }
         if (!result.startsWith("PAGE|") || result.equals(lastPageState)) return;
         lastPageState = result;
-        String[] f = result.split("\\|");
+        String[] f = result.split("\\|", -1);
         if (f.length < 6) return;
+        String dialog = f.length > 6 ? f[6] : "0";
+        String area = f.length > 7 ? f[7] : "";
         logDiag("页面实况:加载=" + f[1]
                 + " 登录按钮=" + ("1".equals(f[2]) ? "有" : "无")
                 + " 扫码弹窗=" + ("1".equals(f[3]) ? "有" : "无")
+                + " 登录弹窗=" + ("1".equals(dialog) ? "有" : "无")
+                + " 地区区号=" + (area.length() > 0 ? area : "未显示")
                 + " 方形图候选=" + f[4] + " 路径=" + f[5]);
+        // 地区检测：登录弹窗已出、没有扫码区、区号非 +86
+        // = 当前 IP 在国外（VPN），抖音只给海外版验证码/密码登录，不给扫码二维码。
+        if (isDouyin() && !qrFound && "1".equals(dialog) && !"1".equals(f[3])
+                && area.length() > 0 && !"+86".equals(area)
+                && !area.equals(overseasAreaCode)) {
+            overseasAreaCode = area;
+            logDiag("地区检测:当前网络在国外（区号" + area
+                    + "），抖音不给扫码二维码，请关掉 VPN 后点刷新");
+            if (statusView != null) {
+                statusView.setText("当前网络在国外（区号" + area
+                        + "），抖音不给扫码二维码，请关掉 VPN 后点刷新");
+            }
+            if (progressBar != null) progressBar.setVisibility(View.GONE);
+            if (fallbackButton != null) fallbackButton.setVisibility(View.VISIBLE);
+            if (visualMode) {
+                Toast.makeText(activity,
+                        "当前网络在国外（区号" + area + "），请关掉 VPN 后点刷新",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private void openFallback() {
