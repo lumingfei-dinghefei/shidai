@@ -143,7 +143,8 @@ public class QrLogin {
     // 页面内直连二维码接口脚本与状态/区域读取脚本（见 injectApiRoute）
     static final String DOUYIN_API_JS = "(function(){"
             + "if(window.__shidaiQrApi&&window.__shidaiQrApi.running)return;"
-            + "var S=window.__shidaiQrApi={running:true,state:'loading',data:'',token:'',expire:0};"
+            + "var S=window.__shidaiQrApi={running:true,state:'loading',data:'',token:'',expire:0,log:[],err:''};"
+            + "function lg(m){S.log.push(m);if(S.log.length>30)S.log.shift();}lg('接口:开始请求 get_qrcode');"
             + "var P='aid=6383&app_name=douyin_web&device_platform=web&referer=&cookie_enabled=true'"
             + " +'&screen_width=1600&screen_height=900&browser_language=zh-CN&browser_platform=Win32'"
             + " +'&browser_name=Mozilla&browser_online=true&timezone_name=Asia%2FShanghai'"
@@ -177,7 +178,7 @@ public class QrLogin {
             + "   if(st==='expired'||Date.now()>S.expire+15000){S.state='expired';S.data='';setTimeout(getQr,800);return;}"
             + "   setTimeout(poll,2500);"
             + " })"
-            + " .catch(function(){setTimeout(poll,3000);});"
+            + " .catch(function(e){lg('接口:check_qrconnect 网络异常 '+(e&&e.message||e));setTimeout(poll,3000);});"
             + "}"
             + "getQr();"
             + "})()";
@@ -280,6 +281,8 @@ public class QrLogin {
     private String qrDataKey = "";
     private String appName = "";
     private String pageUrl = "";
+    private String backupUrl = null;
+    private int routeStage = 0;
     private Checker checker = null;
     private Done done = null;
     private Runnable fallback = null;
@@ -315,9 +318,20 @@ public class QrLogin {
      */
     public void open(final String appName, String url, Checker checker, Done done,
                      Runnable fallback) {
+        open(appName, url, null, checker, done, fallback);
+    }
+
+    /**
+     * @param backupUrl 主路线（首页自动点右上角「登录」）14 秒没出码时的备用路
+     *                  （抖音 passport 直达登录页），可为 null
+     */
+    public void open(final String appName, String url, String backupUrl, Checker checker,
+                     Done done, Runnable fallback) {
         if (container != null) return;
         this.appName = appName;
         this.pageUrl = url;
+        this.backupUrl = backupUrl;
+        this.routeStage = 0;
         this.checker = checker;
         this.done = done;
         this.fallback = fallback;
@@ -497,7 +511,8 @@ public class QrLogin {
         container.addView(panel);
         root.addView(container);
         qrDeadline = System.currentTimeMillis() + QR_TIMEOUT_MS;
-        logDiag("开始:" + appName + " 桌面UA 直达 " + hostPath(url));
+        logDiag("开始:" + appName + " 桌面UA " + hostPath(url)
+                + (backupUrl != null ? " 后台自动点右上角「登录」" : ""));
         webView.loadUrl(url);
         startQrPolling();
         startLoginPolling();
@@ -509,14 +524,25 @@ public class QrLogin {
         qrPoller = new Runnable() {
             @Override public void run() {
                 if (container == null || webView == null) return;
-                if (!qrFound && !mobileUaTried
-                        && System.currentTimeMillis() - qrStartMs > 14000) {
+                long elapsedMs = System.currentTimeMillis() - qrStartMs;
+                if (!qrFound && backupUrl != null && routeStage == 0 && elapsedMs > 14000) {
+                    // 主路线（抖音首页自动点右上角「登录」+ 接口 + 截图裁剪）没出码，
+                    // 换备用路：passport 直达登录页（桌面 UA），接口脚本重新注入。
+                    routeStage = 1;
+                    apiInjected = false;
+                    logDiag("换路:首页14秒没出码，改passport直达登录页备用路");
+                    if (webView != null) {
+                        webView.getSettings().setUserAgentString(DESKTOP_UA);
+                        webView.loadUrl(backupUrl);
+                    }
+                } else if (!qrFound && !mobileUaTried
+                        && elapsedMs > (backupUrl != null ? 28000 : 14000)) {
                     mobileUaTried = true;
                     apiInjected = false;
-                    logDiag("换路:桌面UA 14秒没出码，改移动UA重新加载");
+                    logDiag("换路:桌面UA没出码，改移动UA重新加载");
                     if (webView != null) {
                         webView.getSettings().setUserAgentString(MOBILE_UA);
-                        webView.loadUrl(pageUrl);
+                        webView.loadUrl(backupUrl != null ? backupUrl : pageUrl);
                     }
                 }
                 if (!qrFound && System.currentTimeMillis() > qrDeadline) {
@@ -659,9 +685,10 @@ public class QrLogin {
         qrDeadline = System.currentTimeMillis() + QR_TIMEOUT_MS;
         apiInjected = false;
         mobileUaTried = false;
+        routeStage = 0;
         qrStartMs = System.currentTimeMillis();
         lastCropMs = 0;
-        logDiag("刷新:桌面UA重新加载");
+        logDiag("刷新:桌面UA重新加载" + (backupUrl != null ? "首页" : ""));
         if (webView != null) {
             webView.getSettings().setUserAgentString(DESKTOP_UA);
             webView.loadUrl(pageUrl);

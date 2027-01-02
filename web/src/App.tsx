@@ -76,10 +76,16 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 2.9";
+const VERSION = "拾袋应用版 3.0";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "3.0",
+    items: [
+      "抖音二维码修复：修掉接口脚本未定义变量 bug（此前误报「网络异常 lg is not defined」、二维码被丢弃）；改回抖音首页后台自动点右上角「登录」，接口直连、页面提取、截图裁剪三路取码，14 秒没出码自动换 passport 登录页备用路，诊断日志保留",
+    ],
+  },
   {
     version: "2.9",
     items: [
