@@ -236,6 +236,24 @@ public class QrLogin {
             + "if(S&&S.log)out=out.concat(S.log);"
             + "if(S&&S.err)out.push('接口错误:'+S.err);"
             + "return out.join('\\n');})()";
+    /** 可视诊断页面实况：加载状态/登录按钮/弹窗/二维码候选数，只报告不点击。 */
+    static final String PAGE_STATE_JS = "(function(){"
+            + "function vis(e){var r=e.getBoundingClientRect();var st=getComputedStyle(e);"
+            + "return r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden';}"
+            + "function txt(e){return ((e.innerText||e.textContent||'')+'').replace(/\\s+/g,' ').trim();}"
+            + "var login=0,popup=0,qr=0;"
+            + "var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li');"
+            + "for(var i=0;i<els.length;i++){var e=els[i];if(!vis(e))continue;"
+            + "var r=e.getBoundingClientRect(),t=txt(e);"
+            + "if(t==='登录'&&r.top<320&&r.width>=20&&r.width<=300)login=1;"
+            + "if(t==='扫码登录')popup=1;}"
+            + "var imgs=document.querySelectorAll('img,canvas');"
+            + "for(var j=0;j<imgs.length;j++){var im=imgs[j];if(!vis(im))continue;"
+            + "var ir=im.getBoundingClientRect();"
+            + "if(ir.width>=50&&ir.width<=520&&ir.height>=50&&ir.height<=520"
+            + "&&Math.abs(ir.width-ir.height)<=ir.width*0.2)qr++;}"
+            + "return 'PAGE|'+document.readyState+'|'+login+'|'+popup+'|'+qr+'|'+location.pathname;"
+            + "})()";
     static final String QR_RECT_JS = "(function(){"
             + "function vis(e){var r=e.getBoundingClientRect();var s=getComputedStyle(e);"
             + "return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';}"
@@ -282,6 +300,11 @@ public class QrLogin {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private FrameLayout container = null;
+    private LinearLayout panel = null;
+    private LinearLayout visualBar = null;
+    private TextView visualLogView = null;
+    private boolean visualMode = false;
+    private String lastPageState = "";
     private WebView webView = null;
     private TextView statusView = null;
     private ImageView qrImageView = null;
@@ -356,6 +379,8 @@ public class QrLogin {
         this.cropFailLogged = false;
         this.pageFinishCount = 0;
         this.lastDiag = "";
+        this.visualMode = false;
+        this.lastPageState = "";
         diagLog.setLength(0);
 
         container = new FrameLayout(activity);
@@ -428,7 +453,7 @@ public class QrLogin {
         container.addView(webView);
 
         // 原生二维码卡片（不透明，盖住后台网页）
-        LinearLayout panel = new LinearLayout(activity);
+        panel = new LinearLayout(activity);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(Color.WHITE);
         panel.setLayoutParams(new FrameLayout.LayoutParams(
@@ -506,7 +531,21 @@ public class QrLogin {
         });
         actions.addView(refresh, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button visual = new Button(activity);
+        visual.setText("可视诊断");
+        visual.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setVisualMode(true); }
+        });
+        actions.addView(visual, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(actions);
+        TextView visualHint = new TextView(activity);
+        visualHint.setText("二维码出不来？点「可视诊断」亲眼看后台页面停在哪一步，也可自己点登录。");
+        visualHint.setTextSize(12);
+        visualHint.setTextColor(Color.rgb(120, 130, 145));
+        visualHint.setGravity(Gravity.CENTER);
+        visualHint.setPadding(dp(16), 0, dp(16), dp(4));
+        panel.addView(visualHint);
 
         TextView diagTitle = new TextView(activity);
         diagTitle.setText("诊断日志（出不来时截图这一块发给 EVA）");
@@ -535,6 +574,48 @@ public class QrLogin {
         panel.addView(fallbackButton);
 
         container.addView(panel);
+
+        // 可视诊断顶部日志条：切到可视模式时显示，WebView 在其下方全屏可见可点
+        visualBar = new LinearLayout(activity);
+        visualBar.setOrientation(LinearLayout.VERTICAL);
+        visualBar.setBackgroundColor(Color.rgb(18, 28, 48));
+        visualBar.setPadding(dp(12), dp(8), dp(12), dp(8));
+        visualBar.setVisibility(View.GONE);
+        LinearLayout visualTop = new LinearLayout(activity);
+        visualTop.setOrientation(LinearLayout.HORIZONTAL);
+        visualTop.setGravity(Gravity.CENTER_VERTICAL);
+        TextView visualTitle = new TextView(activity);
+        visualTitle.setText("可视诊断 · 后台页面实况（可自己点页面）");
+        visualTitle.setTextSize(14);
+        visualTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        visualTitle.setTextColor(Color.WHITE);
+        visualTop.addView(visualTitle, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button backCard = new Button(activity);
+        backCard.setText("返回卡片");
+        backCard.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setVisualMode(false); }
+        });
+        visualTop.addView(backCard);
+        Button visualClose = new Button(activity);
+        visualClose.setText("关闭");
+        visualClose.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { finish(false); }
+        });
+        visualTop.addView(visualClose);
+        visualBar.addView(visualTop);
+        visualLogView = new TextView(activity);
+        visualLogView.setTextSize(11);
+        visualLogView.setTextColor(Color.rgb(190, 215, 255));
+        visualLogView.setMaxLines(6);
+        visualLogView.setGravity(Gravity.BOTTOM);
+        visualBar.addView(visualLogView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(96)));
+        FrameLayout.LayoutParams vbp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(150));
+        vbp.gravity = Gravity.TOP;
+        visualBar.setLayoutParams(vbp);
+        container.addView(visualBar);
         root.addView(container);
         qrDeadline = System.currentTimeMillis() + QR_TIMEOUT_MS;
         logDiag("开始:" + appName + " 桌面UA " + hostPath(url)
@@ -580,6 +661,12 @@ public class QrLogin {
                                 new ValueCallback<String>() {
                                     @Override public void onReceiveValue(String value) {
                                         handleQrResult(value);
+                                    }
+                                });
+                        webView.evaluateJavascript(PAGE_STATE_JS,
+                                new ValueCallback<String>() {
+                                    @Override public void onReceiveValue(String value) {
+                                        handlePageState(value);
                                     }
                                 });
                         // 弹窗出现后才截图裁剪兜底，静等页面自己把码加载出来
@@ -723,7 +810,13 @@ public class QrLogin {
             qrDataKey = "";
             return;
         }
-        if (!qrFound) logDiag("二维码:已出现并显示 " + bmp.getWidth() + "x" + bmp.getHeight());
+        if (!qrFound) {
+            logDiag("二维码:已出现并显示 " + bmp.getWidth() + "x" + bmp.getHeight());
+            if (visualMode) {
+                Toast.makeText(activity, "二维码已提取，点「返回卡片」保存到相册",
+                        Toast.LENGTH_LONG).show();
+            }
+        }
         qrBitmap = bmp;
         qrFound = true;
         if (qrImageView != null) {
@@ -768,6 +861,57 @@ public class QrLogin {
             webView.loadUrl(pageUrl);
         }
         startQrPolling();
+    }
+
+    /** 可视诊断开关：开=WebView 前台全屏可见可点+顶部日志条；关=回二维码卡片。 */
+    private void setVisualMode(boolean on) {
+        if (container == null || webView == null || panel == null) return;
+        visualMode = on;
+        panel.setVisibility(on ? View.GONE : View.VISIBLE);
+        if (visualBar != null) visualBar.setVisibility(on ? View.VISIBLE : View.GONE);
+        webView.setClickable(on);
+        webView.setFocusable(on);
+        webView.setFocusableInTouchMode(on);
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) webView.getLayoutParams();
+        lp.topMargin = on ? dp(150) : 0;
+        webView.setLayoutParams(lp);
+        if (on) {
+            updateVisualLog();
+            logDiag("可视诊断:已切到后台页面实况，页面可自己点；看它停在哪一步");
+            Toast.makeText(activity, "这是后台页面实况，可自己点右上角「登录」",
+                    Toast.LENGTH_LONG).show();
+        } else {
+            logDiag("可视诊断:已返回二维码卡片");
+        }
+    }
+
+    private void updateVisualLog() {
+        if (visualLogView == null) return;
+        String all = diagLog.toString();
+        String[] lines = all.split("\n");
+        StringBuilder sb = new StringBuilder();
+        for (int i = Math.max(0, lines.length - 6); i < lines.length; i++) {
+            if (sb.length() > 0) sb.append("\n");
+            sb.append(lines[i]);
+        }
+        visualLogView.setText(sb.toString());
+    }
+
+    private void handlePageState(String value) {
+        if (container == null || value == null) return;
+        String result;
+        try {
+            Object parsed = new JSONTokener(value).nextValue();
+            result = parsed == null ? "" : String.valueOf(parsed);
+        } catch (Exception e) { return; }
+        if (!result.startsWith("PAGE|") || result.equals(lastPageState)) return;
+        lastPageState = result;
+        String[] f = result.split("\\|");
+        if (f.length < 6) return;
+        logDiag("页面实况:加载=" + f[1]
+                + " 登录按钮=" + ("1".equals(f[2]) ? "有" : "无")
+                + " 扫码弹窗=" + ("1".equals(f[3]) ? "有" : "无")
+                + " 方形图候选=" + f[4] + " 路径=" + f[5]);
     }
 
     private void openFallback() {
@@ -900,6 +1044,7 @@ public class QrLogin {
         if (diagLog.length() > 0) diagLog.append("\n");
         diagLog.append(entry);
         if (diagView != null) diagView.setText(diagLog.toString());
+        updateVisualLog();
     }
 
     private void handleDiag(String value) {
@@ -1018,6 +1163,10 @@ public class QrLogin {
         saveButton = null;
         fallbackButton = null;
         diagView = null;
+        panel = null;
+        visualBar = null;
+        visualLogView = null;
+        visualMode = false;
         qrBitmap = null;
         if (checkDone) {
             Toast.makeText(activity,
@@ -1033,6 +1182,7 @@ public class QrLogin {
 
     public boolean handleBack() {
         if (container != null) {
+            if (visualMode) { setVisualMode(false); return true; }
             finish(false);
             return true;
         }
@@ -1056,6 +1206,10 @@ public class QrLogin {
         saveButton = null;
         fallbackButton = null;
         diagView = null;
+        panel = null;
+        visualBar = null;
+        visualLogView = null;
+        visualMode = false;
         qrBitmap = null;
         done = null;
         checker = null;

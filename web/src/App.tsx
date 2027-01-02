@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 3.4";
+const VERSION = "拾袋应用版 3.5";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "3.5",
+    items: [
+      "抖音二维码可视诊断版：二维码卡片新增「可视诊断」按钮，点进去后台精选页全屏可见、可自己点，顶部日志条实时显示页面打开/点登录/弹窗检测/二维码定位每一步，亲眼看它停在哪、弹窗出没出；日志新增页面实况（登录按钮有无、扫码弹窗有无、方形图候选数）",
+      "可视模式里二维码提取成功会提示点「返回卡片」保存；正常二维码卡片模式保留不变",
+    ],
+  },
   {
     version: "3.4",
     items: [
