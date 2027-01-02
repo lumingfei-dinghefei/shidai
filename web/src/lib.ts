@@ -486,6 +486,10 @@ export type ImagesMusicTarget = {
   author?: string;
   platform?: string;
   images: string[];
+  /** 每张图在原图集里的编号（选择性下载时保留原编号）；不传按 1..N。 */
+  imageNumbers?: number[];
+  /** 原图集总张数（进度文案用）。 */
+  imageTotal?: number;
   musicTitle: string;
   musicUrl: string;
 };
@@ -499,7 +503,7 @@ export async function downloadImagesAndMusic(
   onSteps: (steps: DownloadStep[]) => void,
 ): Promise<{ saved: number; failed: number }> {
   const steps: DownloadStep[] = target.images.map((_, i) => ({
-    label: `图片 ${i + 1}/${target.images.length}`,
+    label: `图片 ${target.imageNumbers?.[i] ?? i + 1}/${target.imageTotal ?? target.images.length}`,
     state: "waiting",
     pct: null,
     detail: "",
@@ -510,7 +514,7 @@ export async function downloadImagesAndMusic(
 
   const jobs: Array<{ url: string; filename: string }> = target.images.map((url, i) => ({
     url,
-    filename: mediaFilename({ platform: target.platform, author: target.author, title: target.title, fallback: "图集", url, fallbackExt: "jpg", suffix: `_${i + 1}` }),
+    filename: mediaFilename({ platform: target.platform, author: target.author, title: target.title, fallback: "图集", url, fallbackExt: "jpg", suffix: `_${target.imageNumbers?.[i] ?? i + 1}` }),
   }));
   if (target.musicUrl) {
     jobs.push({

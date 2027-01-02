@@ -65,7 +65,7 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 1.4";
+const VERSION = "拾袋应用版 1.5";
 
 // ---------- 解析超时自动取消 + 手动中断 ----------
 // 单条/批量每条最多等 75 秒；到点自动取消，不再一直试。
@@ -2565,13 +2565,41 @@ function DetailSheet(props: {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [playingFormatUrl, setPlayingFormatUrl] = useState("");
   const [preferEmbed, setPreferEmbed] = useState(false);
+  // 图集选择性下载：默认全选，换一条结果时重置；背景音乐默认一起下。
+  const [selectedImages, setSelectedImages] = useState<Set<number>>(
+    () => new Set(r.images.map((_, i) => i)),
+  );
+  const [includeMusic, setIncludeMusic] = useState(true);
+  const imagesKey = r.images.join("\n");
+  useEffect(() => {
+    setSelectedImages(new Set(r.images.map((_, i) => i)));
+    setIncludeMusic(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imagesKey, r.sourceUrl]);
+  const selectedList = [...selectedImages].filter((i) => i < r.images.length).sort((a, b) => a - b);
+  const toggleImage = (i: number) =>
+    setSelectedImages((prev) => {
+      const next = new Set(prev);
+      if (next.has(i)) next.delete(i);
+      else next.add(i);
+      return next;
+    });
 
   const isImages = r.kind === "images" || (!r.videoUrl && r.images.length > 0);
   function oneClickDownload() {
     const doIt = async () => {
       setOneClickBusy(true);
       const { saved, failed } = isImages
-        ? await downloadImagesAndMusic(r, setOneClickSteps)
+        ? await downloadImagesAndMusic(
+            {
+              ...r,
+              images: selectedList.map((i) => r.images[i] as string),
+              imageNumbers: selectedList.map((i) => i + 1),
+              imageTotal: r.images.length,
+              musicUrl: includeMusic ? r.musicUrl : "",
+            },
+            setOneClickSteps,
+          )
         : await downloadVideoAndAudio(r, setOneClickSteps);
       setOneClickBusy(false);
       props.showToast(
@@ -2579,9 +2607,9 @@ function DetailSheet(props: {
           ? "有一项没下成，看下面每项的原因和直链。"
           : saved > 1
               ? isImages
-                ? r.musicUrl
-                  ? "图片和背景音乐都保存到手机啦。"
-                  : "图片都保存到手机啦。"
+                ? includeMusic && r.musicUrl
+                  ? "选中的图片和背景音乐都保存到手机啦。"
+                  : "选中的图片都保存到手机啦。"
                 : "视频和音频都保存到手机啦。"
               : "已保存到手机。",
       );
@@ -2589,7 +2617,7 @@ function DetailSheet(props: {
     if (props.wifiOnly && onCellular()) {
       props.setConfirm({
         title: "现在是移动网络",
-        body: `你开了「仅 WiFi 下载」。一键下载${isImages ? "图片+音乐" : "视频+音频"}会走不少流量，确定要下吗？`,
+        body: `你开了「仅 WiFi 下载」。下载${isImages ? `选中的 ${selectedList.length} 张图片${includeMusic && r.musicUrl ? "+音乐" : ""}` : "视频+音频"}会走不少流量，确定要下吗？`,
         confirmLabel: "用流量下载",
         action: doIt,
       });
@@ -2752,28 +2780,44 @@ function DetailSheet(props: {
             )}
             {r.images.length > 1 && (
               <div className="mt-3 grid grid-cols-3 gap-2">
-                {r.images.slice(0, 9).map((src, i) => (
-                  <button
-                    key={src + i}
-                    type="button"
-                    aria-label={`查看图集第 ${i + 1} 张大图`}
-                    onClick={() => setLightboxIndex(i)}
-                    className="relative block"
-                  >
-                    <img
-                      src={src}
-                      alt={`图集第 ${i + 1} 张`}
-                      referrerPolicy="no-referrer"
-                      className="aspect-square w-full rounded-2xl border-2 border-[var(--ink)] object-cover"
-                      onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
-                    />
-                    {i === 8 && r.images.length > 9 && (
-                      <span className="absolute inset-0 flex items-center justify-center rounded-2xl bg-black/50 font-extrabold text-white">
-                        +{r.images.length - 9}
+                {r.images.map((src, i) => {
+                  const picked = selectedImages.has(i);
+                  return (
+                    <div key={src + i} className="relative">
+                      <button
+                        type="button"
+                        aria-label={`查看图集第 ${i + 1} 张大图`}
+                        onClick={() => setLightboxIndex(i)}
+                        className="block w-full"
+                      >
+                        <img
+                          src={src}
+                          alt={`图集第 ${i + 1} 张`}
+                          referrerPolicy="no-referrer"
+                          className={`aspect-square w-full rounded-2xl border-2 object-cover ${
+                            picked ? "border-[var(--ink)]" : "border-[var(--border)] opacity-45"
+                          }`}
+                          onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
+                        />
+                      </button>
+                      <span className="absolute left-1.5 top-1.5 rounded-full bg-black/60 px-2 py-0.5 text-xs font-bold text-white">
+                        {i + 1}
                       </span>
-                    )}
-                  </button>
-                ))}
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={picked}
+                        aria-label={`${picked ? "取消选择" : "选择"}第 ${i + 1} 张图片`}
+                        onClick={() => toggleImage(i)}
+                        className={`absolute right-1.5 top-1.5 flex h-7 w-7 items-center justify-center rounded-full border-2 border-[var(--ink)] ${
+                          picked ? "bg-[var(--theme)] text-[var(--ink)]" : "bg-white/90 text-transparent"
+                        }`}
+                      >
+                        <Check size={16} strokeWidth={3.5} aria-hidden />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
             {!r.videoUrl && r.images.length === 0 && r.cover && (
@@ -2842,24 +2886,73 @@ function DetailSheet(props: {
             <section className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
               {(r.videoUrl || r.musicUrl || r.images.length > 0) && (
                 <div className="pb-3">
+                  {isImages && r.images.length > 1 && (
+                    <div className="mb-3 flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-bold">
+                        已选 {selectedList.length} / {r.images.length} 张
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedImages(new Set(r.images.map((_, i) => i)))}
+                        className="rounded-full border-2 border-[var(--ink)] bg-white px-3 py-1 text-sm font-bold"
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedImages(new Set())}
+                        className="rounded-full border-2 border-[var(--border)] bg-white px-3 py-1 text-sm font-bold text-[var(--dim)]"
+                      >
+                        全不选
+                      </button>
+                      {r.musicUrl && (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={includeMusic}
+                          aria-label="背景音乐一起下载"
+                          onClick={() => setIncludeMusic((v) => !v)}
+                          className="ml-auto flex items-center gap-2 text-sm font-bold"
+                        >
+                          背景音乐
+                          <span
+                            aria-hidden
+                            className={`flex h-6 w-11 items-center rounded-full border-2 border-[var(--ink)] px-0.5 ${
+                              includeMusic ? "justify-end bg-[var(--theme)]" : "justify-start bg-white"
+                            }`}
+                          >
+                            <span className="h-4 w-4 rounded-full bg-[var(--ink)]" />
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={oneClickDownload}
-                    disabled={oneClickBusy}
+                    disabled={
+                      oneClickBusy ||
+                      (isImages && selectedList.length === 0 && !(includeMusic && r.musicUrl))
+                    }
                     className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-4 text-lg font-extrabold text-white disabled:opacity-50"
                   >
                     <Download size={20} aria-hidden />
                     {oneClickBusy
                       ? "正在下载…"
                       : isImages
-                        ? `一键下载图片${r.musicUrl ? "+音乐" : ""}（${r.images.length} 张）`
+                        ? selectedList.length === 0
+                          ? includeMusic && r.musicUrl
+                            ? "下载背景音乐"
+                            : "先勾选要下载的图片"
+                          : `下载选中的 ${selectedList.length} 张${includeMusic && r.musicUrl ? "+音乐" : ""}`
                         : r.videoUrl
                           ? "一键下载视频+音频"
                           : "一键下载音频"}
                   </button>
                   <p className="mt-2 text-center text-xs leading-relaxed text-[var(--dim)]">
-                    {isImages && r.musicUrl && "点一次，全部图片和背景音乐一起保存到手机。"}
-                    {isImages && !r.musicUrl && "点一次把全部图片保存到手机。"}
+                    {isImages && r.images.length > 1 && "点缩略图看大图，点右上角勾选框选要下的；只下选中的。"}
+                    {isImages && r.images.length <= 1 && r.musicUrl && "点一次，图片和背景音乐一起保存到手机。"}
+                    {isImages && r.images.length <= 1 && !r.musicUrl && "点一次把图片保存到手机。"}
                     {!isImages && r.videoUrl && r.musicUrl && "点一次，视频和背景音乐两个文件一起保存到手机。"}
                     {!isImages && r.videoUrl && !r.musicUrl && "这条没有背景音乐直链，点一次保存视频，并从视频里提取音频一起保存。"}
                     {!isImages && !r.videoUrl && r.musicUrl && "点一次把音频保存到手机。"}
@@ -2947,20 +3040,32 @@ function DetailSheet(props: {
               )}
               {r.images.length > 0 && (
                 <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
-                  <span className="font-semibold">当前图集（{r.images.length} 张）</span>
+                  <span className="font-semibold">
+                    当前图集（{r.images.length} 张，已选 {selectedList.length} 张）
+                  </span>
                   <span className="flex shrink-0 gap-2">
                     <ThemeButton
-                      label="下载(图片)"
+                      label={`下载选中 ${selectedList.length} 张`}
                       icon={Download}
                       onClick={async () => {
+                        if (selectedList.length === 0) {
+                          props.showToast("先在上面勾选要下载的图片。");
+                          return;
+                        }
                         const res = await downloadImagesAndMusic(
-                          { ...r, musicUrl: "" },
+                          {
+                            ...r,
+                            images: selectedList.map((i) => r.images[i] as string),
+                            imageNumbers: selectedList.map((i) => i + 1),
+                            imageTotal: r.images.length,
+                            musicUrl: "",
+                          },
                           setOneClickSteps,
                         );
                         props.showToast(
                           res.failed
                             ? `图片下完啦：${res.saved} 张已保存，${res.failed} 张没成功，看上方每项的原因和直链。`
-                            : `全部 ${res.saved} 张图片已保存到手机。`,
+                            : `选中的 ${res.saved} 张图片已保存到手机。`,
                         );
                       }}
                     />
