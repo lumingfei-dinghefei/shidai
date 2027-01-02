@@ -201,24 +201,10 @@ public class DouyinWeb {
         bridge.evalJs("window.__onDouyinLogin&&window.__onDouyinLogin(" + loggedIn + ")");
     }
 
-    /** 二维码登录：桌面版登录页扫码区放大，保存到相册用抖音 App 扫。 */
+    /** 二维码登录：网页隐藏后台自动点登录，只显示拾袋二维码卡片。 */
     public void openQrLogin() {
         if (qrLogin == null) qrLogin = new QrLogin(activity, root);
-        String js = "(function(){"
-                + "function clickText(t){var els=document.querySelectorAll('button,a,div,span,li');"
-                + "for(var i=0;i<els.length;i++){if((els[i].textContent||'').trim()===t){els[i].click();return true;}}return false;}"
-                + "clickText('登录');clickText('扫码登录');clickText('二维码登录');"
-                + "var cands=document.querySelectorAll('img,canvas');var best=null,bestScore=0;"
-                + "for(var j=0;j<cands.length;j++){var e=cands[j];var r=e.getBoundingClientRect();"
-                + "var cls=(e.className||'')+' '+(e.getAttribute('src')||'');"
-                + "var score=0;if(/qr|qrcode/i.test(cls))score+=5;"
-                + "if(r.width>80&&r.width<420&&Math.abs(r.width-r.height)<r.width*0.25)score+=3;"
-                + "if(score>bestScore){bestScore=score;best=e;}}"
-                + "if(best&&bestScore>=3){best.scrollIntoView({block:'center'});"
-                + "best.style.transform='scale(2.2)';best.style.transformOrigin='center center';"
-                + "best.style.background='#fff';best.style.position='relative';best.style.zIndex='99999';"
-                + "return 'qr-zoomed';}return 'qr-not-found';})()";
-        qrLogin.open("抖音", "https://www.douyin.com/", js,
+        qrLogin.open("抖音", "https://www.douyin.com/",
                 new QrLogin.Checker() {
                     @Override public boolean isLoggedIn() { return DouyinWeb.this.isLoggedIn(); }
                 },
@@ -227,6 +213,9 @@ public class DouyinWeb {
                         bridge.evalJs("window.__onDouyinLogin&&window.__onDouyinLogin("
                                 + loggedIn + ")");
                     }
+                },
+                new Runnable() {
+                    @Override public void run() { openLogin(); }
                 });
     }
 

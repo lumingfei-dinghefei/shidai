@@ -76,10 +76,16 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 2.6";
+const VERSION = "拾袋应用版 2.7";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "2.7",
+    items: [
+      "二维码登录修复：点登录后网页完全隐藏在后台自动点登录、提取二维码，界面只显示拾袋自己的二维码卡片（加载中→二维码大图），保存到相册的是二维码图本身；抖音、微博都一样，超时可改用网页登录",
+    ],
+  },
   {
     version: "2.6",
     items: [
