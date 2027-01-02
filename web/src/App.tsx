@@ -4,6 +4,7 @@ import {
   Bell,
   BatteryCharging,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clipboard,
@@ -27,7 +28,7 @@ import {
 } from "lucide-react";
 import Hls from "hls.js";
 import { api, fetchCommentImages, historyDedupeKey, type ApiResponse, type CommentImagesResult } from "./api";
-import { Android, clipboardText, copyViaBridge, douyinLoginState, douyinLogout, douyinOpenLogin, hasAndroid } from "./bridge";
+import { Android, clipboardText, copyViaBridge, douyinLoginState, douyinLogout, douyinOpenLogin, hasAndroid, weiboLoginState, weiboLogout, weiboOpenLogin } from "./bridge";
 import { Toolbox } from "./Toolbox";
 import {
   downloadImagesAndMusic,
@@ -75,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 2.3";
+const VERSION = "拾袋应用版 2.4";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "2.4",
+    items: [
+      "更新日志可折叠：设置页默认只展开当前版本，点版本号展开/收起每一版，也可一键展开全部",
+      "平台登录独立页：抖音、微博登录集中管理（登录态只存手机本地，可退出清除）；微博登录后评论区图片能翻更多页，B站无需登录",
+    ],
+  },
   {
     version: "2.3",
     items: [
@@ -3978,6 +3986,128 @@ function SettingRow(props: {
   );
 }
 
+/** 平台登录独立页：抖音/微博登录集中管理，B站无需登录。
+ * 登录态只存手机本地 WebView Cookie，不上传；退出即清本地状态。 */
+function PlatformLoginPage(props: {
+  showToast: (msg: string) => void;
+  onBack: () => void;
+}) {
+  const [dyLoggedIn, setDyLoggedIn] = useState(() => douyinLoginState());
+  const [wbLoggedIn, setWbLoggedIn] = useState(() => weiboLoginState());
+  const [confirmLogout, setConfirmLogout] = useState<"" | "douyin" | "weibo">("");
+
+  const card = (
+    name: string,
+    desc: string,
+    loggedIn: boolean | null,
+    onLogin: () => Promise<void>,
+    onLogout: () => void,
+    key: "douyin" | "weibo" | "bilibili",
+  ) => (
+    <section key={key} className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
+      <p className="flex items-center gap-2 font-extrabold">
+        {name}
+        {loggedIn === null ? (
+          <span className="rounded-full bg-[var(--theme-soft)] px-2 py-0.5 text-xs font-extrabold">无需登录</span>
+        ) : loggedIn ? (
+          <span className="rounded-full bg-[var(--theme)] px-2 py-0.5 text-xs font-extrabold text-[var(--ink)]">已登录</span>
+        ) : (
+          <span className="rounded-full bg-[var(--theme-soft)] px-2 py-0.5 text-xs font-extrabold text-[var(--dim)]">未登录</span>
+        )}
+      </p>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{desc}</p>
+      {loggedIn !== null && (
+        <div className="mt-3 flex gap-2">
+          <button
+            type="button"
+            onClick={() => void onLogin()}
+            className="flex-1 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white"
+          >
+            {loggedIn ? `重新登录${name}` : `登录${name}`}
+          </button>
+          {loggedIn && (
+            <button
+              type="button"
+              onClick={() => {
+                if (confirmLogout !== key) {
+                  setConfirmLogout(key as "douyin" | "weibo");
+                  return;
+                }
+                onLogout();
+                setConfirmLogout("");
+              }}
+              className="flex-1 rounded-full border-2 border-[var(--danger)] px-4 py-3 font-bold text-[var(--danger)]"
+            >
+              {confirmLogout === key ? "确认退出并清除" : "退出登录"}
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+
+  return (
+    <div>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          aria-label="返回设置"
+          onClick={props.onBack}
+          className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-white"
+        >
+          <ChevronLeft size={20} aria-hidden />
+        </button>
+        <h2 className="text-2xl font-extrabold">平台登录</h2>
+      </div>
+      <p className="mt-3 text-sm leading-relaxed text-[var(--dim)]">
+        登录只为了拿评论区图片：抖音不登录拿不到评论图，微博登录后能翻更多页评论。登录状态只存在这台手机本地，不上传；拾袋只在你主动点「评论区图片」时读评论，不会拿你的账号做别的。退出登录会清掉本地状态。
+      </p>
+      {card(
+        "抖音",
+        "评论图片要登录态才给。在拾袋里登录一次抖音，之后详情页点「评论区图片」就能扫。",
+        dyLoggedIn,
+        async () => {
+          const ok = await douyinOpenLogin();
+          setDyLoggedIn(ok);
+          setConfirmLogout("");
+          props.showToast(ok ? "抖音登录成功。" : "还没登录抖音。");
+        },
+        () => {
+          const still = douyinLogout();
+          setDyLoggedIn(still);
+          props.showToast(still ? "退出没清干净，再试一次。" : "已退出抖音登录，本地状态已清除。");
+        },
+        "douyin",
+      )}
+      {card(
+        "微博",
+        "不登录也能扫前几页评论；登录微博后评论区图片能翻更多页。",
+        wbLoggedIn,
+        async () => {
+          const ok = await weiboOpenLogin();
+          setWbLoggedIn(ok);
+          setConfirmLogout("");
+          props.showToast(ok ? "微博登录成功。" : "还没登录微博。");
+        },
+        () => {
+          const still = weiboLogout();
+          setWbLoggedIn(still);
+          props.showToast(still ? "退出没清干净，再试一次。" : "已退出微博登录，本地状态已清除。");
+        },
+        "weibo",
+      )}
+      {card(
+        "B站",
+        "公开接口直接拿评论区图片，不用登录。",
+        null,
+        async () => undefined,
+        () => undefined,
+        "bilibili",
+      )}
+    </div>
+  );
+}
+
 function SettingsTab(props: {
   settings: Settings;
   themeColor: string;
@@ -3988,10 +4118,33 @@ function SettingsTab(props: {
 }) {
   const s = props.settings;
   const [checking, setChecking] = useState(false);
-  const [dyLoggedIn, setDyLoggedIn] = useState(() => douyinLoginState());
-  const [confirmDyLogout, setConfirmDyLogout] = useState(false);
+  const [showPlatformLogin, setShowPlatformLogin] = useState(false);
+  const [, setLoginTick] = useState(0);
+  // 更新日志折叠：默认只展开当前版（数组第一条），每版可单独展开/收起
+  const [expandedChangelog, setExpandedChangelog] = useState<Set<string>>(
+    () => new Set(CHANGELOG.length ? [CHANGELOG[0].version] : []),
+  );
+  const toggleChangelog = (version: string) =>
+    setExpandedChangelog((prev) => {
+      const next = new Set(prev);
+      if (next.has(version)) next.delete(version);
+      else next.add(version);
+      return next;
+    });
   const hsl = hexToHsl(props.themeColor);
   const sliderSat = hsl.s < 12 ? 75 : Math.round(hsl.s);
+
+  if (showPlatformLogin) {
+    return (
+      <PlatformLoginPage
+        showToast={props.showToast}
+        onBack={() => {
+          setShowPlatformLogin(false);
+          setLoginTick((t) => t + 1); // 回设置页刷新入口处登录状态摘要
+        }}
+      />
+    );
+  }
 
   return (
     <div>
@@ -4183,51 +4336,26 @@ function SettingsTab(props: {
         />
       </section>
 
-      <h3 className="mt-6 text-base font-extrabold text-[var(--dim)]">抖音登录（评论区图片）</h3>
-      <section className="mt-2 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
-        <p className="text-sm leading-relaxed text-[var(--dim)]">
-          抖音评论图片要登录态才给。在拾袋里登录一次抖音，之后详情页点「评论区图片」就能扫。登录状态只存在这台手机本地，不上传；拾袋只在你主动点时读评论，不会拿你的账号做别的。
-        </p>
-        <p className="mt-2 font-bold">{dyLoggedIn ? "状态：已登录抖音" : "状态：未登录"}</p>
-        <div className="mt-3 flex gap-2">
-          <button
-            type="button"
-            onClick={async () => {
-              const ok = await douyinOpenLogin();
-              setDyLoggedIn(ok);
-              setConfirmDyLogout(false);
-              props.showToast(ok ? "抖音登录成功。" : "还没登录抖音。");
-            }}
-            className="flex-1 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white"
-          >
-            {dyLoggedIn ? "重新登录抖音" : "登录抖音"}
-          </button>
-          {dyLoggedIn && (
-            <button
-              type="button"
-              onClick={() => {
-                if (!confirmDyLogout) {
-                  setConfirmDyLogout(true);
-                  return;
-                }
-                const still = douyinLogout();
-                setDyLoggedIn(still);
-                setConfirmDyLogout(false);
-                props.showToast(still ? "退出没清干净，再试一次。" : "已退出抖音登录，本地状态已清除。");
-              }}
-              className="flex-1 rounded-full border-2 border-[var(--danger)] px-4 py-3 font-bold text-[var(--danger)]"
-            >
-              {confirmDyLogout ? "确认退出并清除" : "退出登录"}
-            </button>
-          )}
-        </div>
-      </section>
+      <h3 className="mt-6 text-base font-extrabold text-[var(--dim)]">平台登录</h3>
+      <button
+        type="button"
+        onClick={() => setShowPlatformLogin(true)}
+        className="mt-2 flex w-full items-center gap-2 rounded-3xl border-2 border-[var(--ink)] bg-white p-4 text-left"
+      >
+        <span className="flex-1">
+          <span className="block font-extrabold">抖音、微博登录管理</span>
+          <span className="mt-0.5 block text-sm text-[var(--dim)]">
+            抖音{douyinLoginState() ? "已登录" : "未登录"} · 微博{weiboLoginState() ? "已登录" : "未登录"} · B站无需登录。登录态只存手机本地。
+          </span>
+        </span>
+        <ChevronRight size={20} aria-hidden />
+      </button>
 
       <h3 className="mt-6 text-base font-extrabold text-[var(--dim)]">关于</h3>
       <section className="mt-2 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
         <p className="font-bold">支持的平台（2026-12-26 逐平台实测）</p>
         <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-          应用版不做影视剧集解析：爱奇艺/腾讯视频/优酷/芒果TV/搜狐的剧集链接粘进来会提示去空间版拾袋。会员/付费内容一律不绕，拾袋不破 DRM；除抖音评论区图片需你自愿在应用内登录外，不碰账号 Cookie。
+          应用版不做影视剧集解析：爱奇艺/腾讯视频/优酷/芒果TV/搜狐的剧集链接粘进来会提示去空间版拾袋。会员/付费内容一律不绕，拾袋不破 DRM；除评论区图片需你自愿在应用内登录抖音/微博外，不碰账号 Cookie。
         </p>
         <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
           实测能下视频/图片/音乐：抖音（视频、图集+背景音乐）、快手（视频+音乐）、B站（视频）、网易云音乐、QQ音乐、AcFun（m3u8 流媒体）、TikTok（视频、多图帖+背景音乐）、YouTube（360p 音画合一）、X、Facebook、Instagram、Threads、Pinterest（原图）、Vimeo（多为 m3u8 流媒体）、Twitch 片段、Dailymotion（m3u8 流媒体）、Telegram。还有任意视频/图片/音乐直链文件。
@@ -4246,7 +4374,7 @@ function SettingsTab(props: {
         </p>
         <p className="mt-4 font-bold">隐私</p>
         <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-          解析只读取公开分享页面和平台公开接口，不收集账号、密码和 Cookie。唯一例外是抖音评论区图片：你自愿在应用内登录抖音后，登录态只存在这台手机本地、可在设置里一键退出清除，拾袋只在你主动点时读该作品的公开评论图片。少数平台（如 X）公开页不给内容时，会走公开嵌入接口兜底，只传帖子编号，并在结果里标注。历史、统计和设置都存在这台手机本地，不上传、不与空间版同步，清空前会先问你。保存的内容请仅供个人收藏，转载请尊重原作者。
+          解析只读取公开分享页面和平台公开接口，不收集账号、密码和 Cookie。唯一例外是评论区图片：你自愿在应用内登录抖音/微博后，登录态只存在这台手机本地、可在设置「平台登录」里一键退出清除，拾袋只在你主动点时读该作品的公开评论图片。少数平台（如 X）公开页不给内容时，会走公开嵌入接口兜底，只传帖子编号，并在结果里标注。历史、统计和设置都存在这台手机本地，不上传、不与空间版同步，清空前会先问你。保存的内容请仅供个人收藏，转载请尊重原作者。
         </p>
         <p className="mt-4 font-bold">解析超时与中断</p>
         <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
@@ -4254,23 +4382,56 @@ function SettingsTab(props: {
         </p>
         <p className="mt-4 font-bold">版本</p>
         <p className="mt-1 text-sm text-[var(--dim)]">{VERSION} · 懒羊羊大王制作</p>
-        <p className="mt-4 font-bold">更新日志</p>
-        <div className="mt-2 flex flex-col gap-3">
-          {CHANGELOG.map((entry, i) => (
-            <div key={entry.version} className="rounded-2xl bg-[var(--theme-soft)] p-3">
-              <p className="flex items-center gap-2 text-sm font-extrabold">
-                {entry.version}
-                {i === 0 && (
-                  <span className="rounded-full bg-[var(--theme)] px-2 py-0.5 text-xs font-extrabold text-[var(--ink)]">当前</span>
+        <div className="mt-4 flex items-center justify-between gap-2">
+          <p className="font-bold">更新日志</p>
+          <button
+            type="button"
+            onClick={() =>
+              setExpandedChangelog(
+                expandedChangelog.size >= CHANGELOG.length
+                  ? new Set(CHANGELOG.length ? [CHANGELOG[0].version] : [])
+                  : new Set(CHANGELOG.map((e) => e.version)),
+              )
+            }
+            className="rounded-full bg-[var(--theme-soft)] px-3 py-1 text-xs font-extrabold text-[var(--ink)]"
+          >
+            {expandedChangelog.size >= CHANGELOG.length ? "只看当前版" : "展开全部"}
+          </button>
+        </div>
+        <div className="mt-2 flex flex-col gap-2">
+          {CHANGELOG.map((entry, i) => {
+            const open = expandedChangelog.has(entry.version);
+            return (
+              <div key={entry.version} className="rounded-2xl bg-[var(--theme-soft)] p-3">
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  onClick={() => toggleChangelog(entry.version)}
+                  className="flex w-full items-center gap-2 text-left text-sm font-extrabold"
+                >
+                  <span>{entry.version}</span>
+                  {i === 0 && (
+                    <span className="rounded-full bg-[var(--theme)] px-2 py-0.5 text-xs font-extrabold text-[var(--ink)]">当前</span>
+                  )}
+                  <span className="ml-auto flex items-center gap-1 text-xs font-bold text-[var(--dim)]">
+                    {open ? "收起" : "展开"}
+                    <ChevronDown
+                      size={16}
+                      aria-hidden
+                      className={`transition-transform duration-200 ${open ? "rotate-180" : ""}`}
+                    />
+                  </span>
+                </button>
+                {open && (
+                  <ul className="mt-1.5 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--dim)]">
+                    {entry.items.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
                 )}
-              </p>
-              <ul className="mt-1.5 list-disc space-y-1 pl-5 text-sm leading-relaxed text-[var(--dim)]">
-                {entry.items.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          ))}
+              </div>
+            );
+          })}
         </div>
         <details className="mt-4">
           <summary className="cursor-pointer font-bold">免责声明</summary>

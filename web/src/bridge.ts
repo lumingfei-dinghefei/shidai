@@ -315,3 +315,92 @@ export function douyinCommentImages(awemeId: string, kind: string): Promise<unkn
     }
   });
 }
+
+/* ---------- 微博登录与评论区图片（原生 WebView，登录态只存手机本地） ---------- */
+type WeiboBridge = {
+  weiboLoginState(): string;
+  weiboOpenLogin(): void;
+  weiboLogout(): string;
+  weiboCommentImages(ref: string, cbId: string): void;
+};
+function weiboBridge(): WeiboBridge | null {
+  const a = Android as unknown as Partial<WeiboBridge> | null;
+  return a && typeof a.weiboCommentImages === "function" ? (a as WeiboBridge) : null;
+}
+export function weiboLoginState(): boolean {
+  const b = weiboBridge();
+  if (!b) return false;
+  try {
+    return !!JSON.parse(b.weiboLoginState()).loggedIn;
+  } catch {
+    return false;
+  }
+}
+let weiboLoginWaiter: ((loggedIn: boolean) => void) | null = null;
+(window as unknown as { __onWeiboLogin?: (loggedIn: boolean) => void }).__onWeiboLogin = (
+  loggedIn,
+) => {
+  const w = weiboLoginWaiter;
+  weiboLoginWaiter = null;
+  w?.(!!loggedIn);
+};
+/** 打开应用内微博登录页，用户点「登录好了/关闭」后 resolve 是否已登录。 */
+export function weiboOpenLogin(): Promise<boolean> {
+  const b = weiboBridge();
+  if (!b) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    weiboLoginWaiter = resolve;
+    try {
+      b.weiboOpenLogin();
+    } catch {
+      weiboLoginWaiter = null;
+      resolve(false);
+    }
+  });
+}
+export function weiboLogout(): boolean {
+  const b = weiboBridge();
+  if (!b) return false;
+  try {
+    return !!JSON.parse(b.weiboLogout()).loggedIn;
+  } catch {
+    return false;
+  }
+}
+const weiboCommentWaiters = new Map<string, (v: unknown) => void>();
+let weiboSeq = 0;
+(window as unknown as {
+  __onWeiboComments?: (cbId: string, raw: string) => void;
+}).__onWeiboComments = (cbId, raw) => {
+  const resolve = weiboCommentWaiters.get(cbId);
+  if (!resolve) return;
+  weiboCommentWaiters.delete(cbId);
+  try {
+    resolve(JSON.parse(raw));
+  } catch (e) {
+    resolve({ error: String(e), images: [], scanned: 0, total: -1, note: "" });
+  }
+};
+export function weiboCommentImages(ref: string): Promise<unknown> {
+  const b = weiboBridge();
+  if (!b) return Promise.resolve({ error: "不在应用内，拿不到微博评论图片", images: [] });
+  return new Promise((resolve) => {
+    const cbId = `wb${++weiboSeq}_${Date.now()}`;
+    const timer = setTimeout(() => {
+      if (weiboCommentWaiters.delete(cbId)) {
+        resolve({ error: "扫微博评论超时了，再试一次", images: [], scanned: 0, total: -1, note: "" });
+      }
+    }, 45_000);
+    weiboCommentWaiters.set(cbId, (v) => {
+      clearTimeout(timer);
+      resolve(v);
+    });
+    try {
+      b.weiboCommentImages(ref, cbId);
+    } catch (e) {
+      clearTimeout(timer);
+      weiboCommentWaiters.delete(cbId);
+      resolve({ error: String(e), images: [], scanned: 0, total: -1, note: "" });
+    }
+  });
+}

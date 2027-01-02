@@ -47,7 +47,7 @@ import java.util.concurrent.Executors;
 import java.util.zip.GZIPInputStream;
 
 /**
- * window.Android bridge. Contract: CONTRACT（解析器契约，见 parsers-core.js 头部说明）
+ * window.Android bridge. Contract: ~/workspace/shi-dai-app/CONTRACT.md
  * httpAsync runs on a background pool and reports through
  * window.__onHttpResult(cbId, jsonString) so the WebView JS thread stays
  * free (a synchronous bridge call froze clicks, e.g. the cancel button,
@@ -68,8 +68,10 @@ public class JsBridge {
     private final ExecutorService pool = Executors.newFixedThreadPool(6);
     private volatile String pendingShareText = null;
     private DouyinWeb douyinWeb = null;
+    private WeiboWeb weiboWeb = null;
 
     void setDouyinWeb(DouyinWeb douyinWeb) { this.douyinWeb = douyinWeb; }
+    void setWeiboWeb(WeiboWeb weiboWeb) { this.weiboWeb = weiboWeb; }
 
     public JsBridge(Activity activity, WebView webView) {
         this.activity = activity;
@@ -866,6 +868,44 @@ public class JsBridge {
                     evalJs("window.__onDouyinComments&&window.__onDouyinComments("
                             + JSONObject.quote(cbId)
                             + ",\"{\\\"error\\\":\\\"抖音模块没加载上，重启应用再试\\\"}\")");
+                }
+            }
+        });
+    }
+
+    // ---------- 微博登录与评论区图片（登录态只存本机，JS 只拿布尔/图片列表） ----------
+    @JavascriptInterface
+    public String weiboLoginState() {
+        boolean loggedIn = weiboWeb != null && weiboWeb.isLoggedIn();
+        return "{\"loggedIn\":" + loggedIn + "}";
+    }
+
+    @JavascriptInterface
+    public void weiboOpenLogin() {
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (weiboWeb != null) weiboWeb.openLogin();
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public String weiboLogout() {
+        if (weiboWeb != null) weiboWeb.logout();
+        boolean loggedIn = weiboWeb != null && weiboWeb.isLoggedIn();
+        return "{\"loggedIn\":" + loggedIn + "}";
+    }
+
+    @JavascriptInterface
+    public void weiboCommentImages(final String ref, final String cbId) {
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (weiboWeb != null) {
+                    weiboWeb.fetchCommentImages(ref, cbId);
+                } else {
+                    evalJs("window.__onWeiboComments&&window.__onWeiboComments("
+                            + JSONObject.quote(cbId)
+                            + ",\"{\\\"error\\\":\\\"微博模块没加载上，重启应用再试\\\"}\")");
                 }
             }
         });

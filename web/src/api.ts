@@ -2,7 +2,7 @@
 // 应用版界面 1:1 搬运，接口形状保持一致，实现换成本地解析器 JS
 // （assets/js/parsers-*.js，挂 window.ShiDaiParsers）+ Android 桥 +
 // localStorage 持久化。影视相关接口（选集/聚合/自定义源）已按用户要求删除。
-import { douyinCommentImages, httpViaBridge, registerHeaders } from "./bridge";
+import { douyinCommentImages, httpViaBridge, registerHeaders, weiboCommentImages, weiboLoginState } from "./bridge";
 import { canonicalUrl, linkDedupeKey, workIdFromUrl } from "./lib";
 
 export type MediaFormat = {
@@ -323,9 +323,10 @@ type CommentImagesRaw = {
   needLogin?: boolean;
 };
 
-/** 评论区图片：B站/微博走公开接口匿名扫热门评论；抖音走原生 WebView
- * （用户自愿在应用内登录，登录态只存手机本地）。只在用户主动点时调用，
- * 结果不进历史（直链会过期），详情页临时展示。 */
+/** 评论区图片：B站走公开接口匿名扫热门评论；微博未登录走公开接口匿名扫，
+ * 已在「平台登录」登录微博则走原生登录态分页（能翻更多页）；抖音走原生
+ * WebView（用户自愿在应用内登录，登录态只存手机本地）。只在用户主动点时
+ * 调用，结果不进历史（直链会过期），详情页临时展示。 */
 export async function fetchCommentImages(result: ParseResult): Promise<CommentImagesResult> {
   const base: CommentImagesResult = {
     platform: result.platform, images: [], scanned: 0, total: null,
@@ -342,6 +343,13 @@ export async function fetchCommentImages(result: ParseResult): Promise<CommentIm
         awemeId, result.kind === "images" ? "note" : "video",
       )) as CommentImagesRaw;
       raw.headers = { Referer: "https://www.douyin.com/" };
+    } else if (result.platform === "微博" && weiboLoginState()) {
+      const ref = result.commentRef ||
+        (result.sourceUrl.match(/m\.weibo\.cn\/(?:status|detail)\/([A-Za-z0-9]+)/)?.[1] ?? "") ||
+        (result.sourceUrl.match(/weibo\.com\/(?:detail\/|\d+\/)([A-Za-z0-9]+)/)?.[1] ?? "");
+      if (!ref) return { ...base, error: "没识别到微博帖子 ID，重新解析这条再试。" };
+      raw = (await weiboCommentImages(ref)) as CommentImagesRaw;
+      raw.headers = { Referer: "https://weibo.com/" };
     } else if (result.platform === "B站" || result.platform === "微博") {
       const fn = parsersRoot()?.domestic?.commentImages;
       if (!fn) return { ...base, error: "解析器没加载上，重启应用再试。" };

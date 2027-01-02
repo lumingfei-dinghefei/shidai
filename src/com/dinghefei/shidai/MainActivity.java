@@ -32,6 +32,7 @@ public class MainActivity extends Activity {
     private FrameLayout rootLayout;
     private JsBridge bridge;
     private DouyinWeb douyinWeb;
+    private WeiboWeb weiboWeb;
     private boolean pageReady = false;
     private ValueCallback<Uri[]> fileChooserCallback = null;
 
@@ -64,6 +65,8 @@ public class MainActivity extends Activity {
         rootLayout.addView(webView);
         douyinWeb = new DouyinWeb(this, rootLayout, bridge);
         bridge.setDouyinWeb(douyinWeb);
+        weiboWeb = new WeiboWeb(this, rootLayout, bridge);
+        bridge.setWeiboWeb(weiboWeb);
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -303,6 +306,7 @@ public class MainActivity extends Activity {
     @Override
     public void onBackPressed() {
         if (douyinWeb != null && douyinWeb.handleBack()) return;
+        if (weiboWeb != null && weiboWeb.handleBack()) return;
         webView.evaluateJavascript(
                 "(window.__onBack&&window.__onBack())?true:false",
                 new ValueCallback<String>() {
@@ -317,6 +321,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (douyinWeb != null) douyinWeb.destroy();
+        if (weiboWeb != null) weiboWeb.destroy();
         if (webView != null) {
             webView.destroy();
         }
