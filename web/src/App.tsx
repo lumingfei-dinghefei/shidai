@@ -75,10 +75,16 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 2.1";
+const VERSION = "拾袋应用版 2.2";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "2.2",
+    items: [
+      "图集下载拆开：主按钮只下图片（1 张时「下载这张图片」），有背景音乐时可点「图片+音乐一起下」，音乐也能单独下载",
+    ],
+  },
   {
     version: "2.1",
     items: [
@@ -3107,7 +3113,7 @@ function DetailSheet(props: {
     });
 
   const isImages = r.kind === "images" || (!r.videoUrl && r.images.length > 0);
-  function oneClickDownload() {
+  function oneClickDownload(withMusic = false) {
     const doIt = async () => {
       setOneClickBusy(true);
       const { saved, failed } = isImages
@@ -3117,7 +3123,7 @@ function DetailSheet(props: {
               images: selectedList.map((i) => r.images[i] as string),
               imageNumbers: selectedList.map((i) => i + 1),
               imageTotal: r.images.length,
-              musicUrl: includeMusic ? r.musicUrl : "",
+              musicUrl: withMusic ? r.musicUrl : "",
             },
             setOneClickSteps,
           )
@@ -3128,7 +3134,7 @@ function DetailSheet(props: {
           ? "有一项没下成，看下面每项的原因和直链。"
           : saved > 1
               ? isImages
-                ? includeMusic && r.musicUrl
+                ? withMusic && r.musicUrl
                   ? "选中的图片和背景音乐都保存到手机啦。"
                   : "选中的图片都保存到手机啦。"
                 : "视频和音频都保存到手机啦。"
@@ -3138,7 +3144,7 @@ function DetailSheet(props: {
     if (props.wifiOnly && onCellular()) {
       props.setConfirm({
         title: "现在是移动网络",
-        body: `你开了「仅 WiFi 下载」。下载${isImages ? `选中的 ${selectedList.length} 张图片${includeMusic && r.musicUrl ? "+音乐" : ""}` : "视频+音频"}会走不少流量，确定要下吗？`,
+        body: `你开了「仅 WiFi 下载」。下载${isImages ? `选中的 ${selectedList.length} 张图片${withMusic && r.musicUrl ? "+音乐" : ""}` : "视频+音频"}会走不少流量，确定要下吗？`,
         confirmLabel: "用流量下载",
         action: doIt,
       });
@@ -3421,11 +3427,8 @@ function DetailSheet(props: {
                 <div className="pb-3">
                   <button
                     type="button"
-                    onClick={oneClickDownload}
-                    disabled={
-                      oneClickBusy ||
-                      (isImages && selectedList.length === 0 && !(includeMusic && r.musicUrl))
-                    }
+                    onClick={() => oneClickDownload(false)}
+                    disabled={oneClickBusy || (isImages && selectedList.length === 0)}
                     className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-4 text-lg font-extrabold text-white disabled:opacity-50"
                   >
                     <Download size={20} aria-hidden />
@@ -3433,17 +3436,28 @@ function DetailSheet(props: {
                       ? "正在下载…"
                       : isImages
                         ? selectedList.length === 0
-                          ? includeMusic && r.musicUrl
-                            ? "下载背景音乐"
-                            : "先勾选要下载的图片"
-                          : `下载选中的 ${selectedList.length} 张${includeMusic && r.musicUrl ? "+音乐" : ""}`
+                          ? "先勾选要下载的图片"
+                          : selectedList.length === 1
+                            ? "下载这张图片"
+                            : `下载图片（${selectedList.length} 张）`
                         : r.videoUrl
                           ? "一键下载视频+音频"
                           : "一键下载音频"}
                   </button>
+                  {isImages && r.musicUrl && includeMusic && selectedList.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => oneClickDownload(true)}
+                      disabled={oneClickBusy}
+                      className="mt-2 flex w-full items-center justify-center gap-2 rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-extrabold text-[var(--ink)] disabled:opacity-50"
+                    >
+                      <Download size={18} aria-hidden />
+                      图片+音乐一起下
+                    </button>
+                  )}
                   <p className="mt-2 text-center text-xs leading-relaxed text-[var(--dim)]">
-                    {isImages && r.images.length > 1 && "勾选要下的图，点上面按钮一次保存。"}
-                    {isImages && r.images.length <= 1 && r.musicUrl && "点一次，图片和背景音乐一起保存到手机。"}
+                    {isImages && r.images.length > 1 && "勾选要下的图，主按钮只下图片；有音乐时可点图片+音乐一起下。"}
+                    {isImages && r.images.length <= 1 && r.musicUrl && "主按钮只下图片；想连背景音乐一起下，点下面那个按钮。"}
                     {isImages && r.images.length <= 1 && !r.musicUrl && "点一次把图片保存到手机。"}
                     {!isImages && r.videoUrl && r.musicUrl && "点一次，视频和背景音乐两个文件一起保存到手机。"}
                     {!isImages && r.videoUrl && !r.musicUrl && "这条没有背景音乐直链，点一次保存视频，并从视频里提取音频一起保存。"}
@@ -3475,7 +3489,7 @@ function DetailSheet(props: {
                     {r.musicTitle && <span className="block truncate text-sm text-[var(--dim)]">{r.musicTitle}</span>}
                   </span>
                   <span className="flex shrink-0 items-center gap-2">
-                    {isImages && r.images.length > 1 && (
+                    {isImages && (
                       <button type="button" role="switch" aria-checked={includeMusic} aria-label="背景音乐一起下载"
                         onClick={() => setIncludeMusic((v) => !v)} className="flex items-center gap-1.5 text-sm font-bold">
                         一起下

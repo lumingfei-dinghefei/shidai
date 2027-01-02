@@ -13,7 +13,7 @@ ANDROID_JAR="$SDK/platforms/android-34/android.jar"
 ASSETS_SRC="$ROOT/app/src/main/assets"
 BUILD="$ROOT/build"
 OUT_DIR="${SHIDAI_OUT_DIR:-$ROOT/dist}"
-OUT_APK="$OUT_DIR/shidai.apk"
+OUT_APK="${OUT_APK:-$OUT_DIR/shidai.apk}"
 KS="${SHIDAI_KEYSTORE:-$ROOT/shidai.keystore}"
 KS_PASS="${SHIDAI_KEYSTORE_PASSWORD:-}"
 KS_ALIAS="${SHIDAI_KEY_ALIAS:-shidai}"
@@ -58,7 +58,7 @@ echo ">> aapt2 link"
   -A "$BUILD/assets" \
   --java "$BUILD/gen" \
   --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 12 --version-name 2.1 \
+  --version-code 13 --version-name 2.2 \
   "$BUILD/res.zip"
 
 echo ">> javac"
