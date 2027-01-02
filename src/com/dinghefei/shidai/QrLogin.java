@@ -151,16 +151,16 @@ public class QrLogin {
             + "fire(c.e);return 'CLICKED|'+c.label;}"
             + "return 'WAITING|'+document.readyState;})()";
 
-    /** 静等脚本：只找二维码/弹窗，绝不点击（抖音点过一次登录后用）。 */
+    /** 静等脚本：只找二维码/弹窗，绝不点击（抖音等待补点间隔/弹窗已出时用）。 */
     static final String QR_WAIT_JS = "(function(){" + QR_HELPERS_JS
             + "var q=findQr();if(q)return q;"
             + "if(anchor())return 'POPUP|扫码登录';"
             + "return 'WAITING|no-popup';})()";
 
     /**
-     * 抖音点一次脚本：页面打开后只找右上角「登录」点一次；
-     * 弹窗/二维码已在则直接报告，不再点击。原生层保证只在未点过时调用，
-     * 返回 CLICKED 后永不再调用本脚本。
+     * 抖音点击脚本：找右上角「登录」点一次；
+     * 弹窗/二维码已在则直接报告，不点击。原生层控制时机：
+     * 页面加载完等 3 秒首点，5 秒没弹窗补点，最多 3 次，弹窗出现停点。
      */
     static final String DOUYIN_CLICK_JS = "(function(){" + QR_HELPERS_JS
             + "var q=findQr();if(q)return q;"
@@ -331,9 +331,13 @@ public class QrLogin {
     private final StringBuilder diagLog = new StringBuilder();
     private String lastDiag = "";
     private boolean mobileUaTried = false;
-    // 抖音简化路线状态：页面打开 → 点一次登录 → 弹窗出现 → 二维码出现
+    // 抖音路线状态：页面加载完等几秒 → 点登录 → 5 秒没弹窗补点（最多 3 次）
+    // → 弹窗出现立刻停点、静等出码
     private boolean douyinPageOpened = false;
-    private boolean douyinLoginClicked = false;
+    private long douyinPageOpenedMs = 0;
+    private int douyinClickCount = 0;
+    private long douyinLastClickMs = 0;
+    private boolean douyinClickPending = false;
     private boolean popupLogged = false;
     private boolean cropFailLogged = false;
     private int pageFinishCount = 0;
@@ -374,7 +378,10 @@ public class QrLogin {
         this.lastCropMs = 0;
         this.mobileUaTried = false;
         this.douyinPageOpened = false;
-        this.douyinLoginClicked = false;
+        this.douyinPageOpenedMs = 0;
+        this.douyinClickCount = 0;
+        this.douyinLastClickMs = 0;
+        this.douyinClickPending = false;
         this.popupLogged = false;
         this.cropFailLogged = false;
         this.pageFinishCount = 0;
@@ -428,7 +435,8 @@ public class QrLogin {
                 if (isDouyin()) {
                     if (!douyinPageOpened) {
                         douyinPageOpened = true;
-                        logDiag("页面:已打开 " + hostPath(url) + "，点一次「登录」后静等出码");
+                        douyinPageOpenedMs = System.currentTimeMillis();
+                        logDiag("页面:已打开 " + hostPath(url) + "，等页面稳几秒再点「登录」");
                     }
                 } else {
                     logDiag("页面:加载完成(" + pageFinishCount + ") " + hostPath(url));
@@ -619,15 +627,16 @@ public class QrLogin {
         root.addView(container);
         qrDeadline = System.currentTimeMillis() + QR_TIMEOUT_MS;
         logDiag("开始:" + appName + " 桌面UA " + hostPath(url)
-                + (isDouyin() ? " 只点一次登录、静等弹窗二维码，不注入直连、不换路" : ""));
+                + (isDouyin() ? " 页面稳了再点登录、没弹窗补点最多3次，不注入直连、不换路" : ""));
         webView.loadUrl(url);
         startQrPolling();
         startLoginPolling();
     }
 
     // ---------- 后台点登录 + 提取二维码 ----------
-    // 抖音简化路线：jingxuan 页打开后只点一次「登录」，之后只静等弹窗
-    // 二维码出现（DOM 提取/截图裁剪），不注入直连、不换路、不反复点击。
+    // 抖音路线：jingxuan 页加载 complete 后等 3 秒再点「登录」（刚进去
+    // 点太早页面没反应过来、弹窗不出）；点后 5 秒没弹窗再补点，最多 3 次，
+    // 弹窗一出现立刻停点、静等出码（DOM 提取/截图裁剪），不注入直连、不换路。
     // 微博保持原路线（接口直连 + 页面提取 + 截图裁剪）。
     private void startQrPolling() {
         stopQrPolling();
@@ -655,9 +664,17 @@ public class QrLogin {
                 }
                 if (isDouyin()) {
                     if (douyinPageOpened) {
-                        // 未点过才用点击脚本；点过一次后只静等，绝不再点
+                        // 页面稳 3 秒后首点；之后每 5 秒没弹窗补点，最多 3 次；
+                        // 弹窗出现/已出码立刻停点。点击脚本本身也先查弹窗/二维码。
+                        long nowClickMs = System.currentTimeMillis();
+                        boolean mayClick = !popupLogged && !qrFound
+                                && douyinClickCount < 3 && !douyinClickPending
+                                && nowClickMs - douyinPageOpenedMs >= 3000
+                                && (douyinClickCount == 0
+                                    || nowClickMs - douyinLastClickMs >= 5000);
+                        if (mayClick) douyinClickPending = true;
                         webView.evaluateJavascript(
-                                douyinLoginClicked ? QR_WAIT_JS : DOUYIN_CLICK_JS,
+                                mayClick ? DOUYIN_CLICK_JS : QR_WAIT_JS,
                                 new ValueCallback<String>() {
                                     @Override public void onReceiveValue(String value) {
                                         handleQrResult(value);
@@ -722,6 +739,7 @@ public class QrLogin {
 
     private void handleQrResult(String value) {
         if (container == null || value == null) return;
+        douyinClickPending = false;
         String result;
         try {
             Object parsed = new JSONTokener(value).nextValue();
@@ -731,7 +749,6 @@ public class QrLogin {
         }
         if (result.startsWith("POPUP|")) {
             if (isDouyin()) {
-                douyinLoginClicked = true; // 弹窗已在，绝不再点登录
                 if (!popupLogged) {
                     popupLogged = true;
                     logDiag("弹窗:扫码登录弹窗已出现，静等二维码加载");
@@ -742,7 +759,6 @@ public class QrLogin {
         if (result.startsWith("FOUND|")) {
             if (isDouyin() && !popupLogged) {
                 popupLogged = true;
-                douyinLoginClicked = true;
                 logDiag("弹窗:扫码登录弹窗已出现，静等二维码加载");
             }
             String data = result.substring("FOUND|".length());
@@ -762,8 +778,10 @@ public class QrLogin {
             }
         } else if (result.startsWith("CLICKED|")) {
             if (isDouyin()) {
-                douyinLoginClicked = true;
-                logDiag("页面:已点一次「登录」，静等弹窗二维码（不再重复点击）");
+                douyinClickCount++;
+                douyinLastClickMs = System.currentTimeMillis();
+                logDiag("页面:已点第" + douyinClickCount + "次「登录」，等弹窗出现"
+                        + (douyinClickCount < 3 ? "（5秒没弹窗再补点）" : "（已达3次，不再点）"));
             } else {
                 logDiag("页面:已自动点击「" + result.substring(8) + "」");
             }
@@ -850,12 +868,15 @@ public class QrLogin {
         apiInjected = false;
         mobileUaTried = false;
         douyinPageOpened = false;
-        douyinLoginClicked = false;
+        douyinPageOpenedMs = 0;
+        douyinClickCount = 0;
+        douyinLastClickMs = 0;
+        douyinClickPending = false;
         popupLogged = false;
         cropFailLogged = false;
         qrStartMs = System.currentTimeMillis();
         lastCropMs = 0;
-        logDiag("刷新:桌面UA重新加载" + (isDouyin() ? "jingxuan页，打开后点一次登录静等出码" : ""));
+        logDiag("刷新:桌面UA重新加载" + (isDouyin() ? "jingxuan页，页面稳了再点登录、没弹窗补点" : ""));
         if (webView != null) {
             webView.getSettings().setUserAgentString(DESKTOP_UA);
             webView.loadUrl(pageUrl);

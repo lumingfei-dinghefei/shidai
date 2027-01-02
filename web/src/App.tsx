@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 3.5";
+const VERSION = "拾袋应用版 3.6";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "3.6",
+    items: [
+      "抖音二维码点击时机修复：此前页面刚打开就点「登录」，页面还没反应过来、扫码弹窗不出；现在等页面加载完稳几秒再点，点后 5 秒没弹窗再补点一次（最多 3 次），弹窗一出现立刻停点、静等二维码加载",
+      "可视诊断模式保留，日志会记第几次点击、弹窗是否出现",
+    ],
+  },
   {
     version: "3.5",
     items: [
