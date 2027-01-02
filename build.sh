@@ -58,7 +58,7 @@ echo ">> aapt2 link"
   -A "$BUILD/assets" \
   --java "$BUILD/gen" \
   --min-sdk-version 24 --target-sdk-version 34 \
-  --version-code 32 --version-name 4.1 \
+  --version-code 33 --version-name 4.2 \
   "$BUILD/res.zip"
 
 echo ">> javac"

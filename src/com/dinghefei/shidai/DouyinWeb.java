@@ -213,7 +213,7 @@ public class DouyinWeb {
 
     private static final int MAX_SCANNED = 100;
     private static final long FETCH_TIMEOUT_MS = 30000;
-    private static final long QUIET_FINISH_MS = 7000;
+    private static final long QUIET_FINISH_MS = 10000;
 
     private final Activity activity;
     private final FrameLayout root;
@@ -585,6 +585,9 @@ public class DouyinWeb {
             replyFetch(cbId, errorJson("没识别到抖音作品 ID，重新解析这条再试"));
             return;
         }
+        // 登录态真正带上：先恢复本地保存的 Cookie 并落盘，再判登录
+        restoreSavedCookies();
+        CookieManager.getInstance().flush();
         if (!isLoggedIn()) {
             JSONObject o = errorJson("抖音评论图片需要先在拾袋里登录抖音");
             try { o.put("needLogin", true); } catch (Exception ignored) { }
@@ -604,19 +607,27 @@ public class DouyinWeb {
         while (fetchImages.length() > 0) fetchImages.remove(0);
 
         hiddenWebView = makeWebView();
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(2), dp(2),
+        // 审查修复：此前 2x2dp 隐藏页视口太小，作品页评论区常不触发加载；
+        // 给真实尺寸（仍几乎透明、不可点），桌面布局下评论列表才会请求。
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(360), dp(640),
                 Gravity.BOTTOM | Gravity.END);
         hiddenWebView.setLayoutParams(lp);
         hiddenWebView.setAlpha(0.01f);
+        hiddenWebView.setClickable(false);
+        hiddenWebView.setFocusable(false);
+        hiddenWebView.setFocusableInTouchMode(false);
         hiddenWebView.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view,
                                                               WebResourceRequest request) {
                 String url = request.getUrl().toString();
-                if (url.contains("/aweme/v1/web/comment/list")) {
+                if (url.contains("/aweme/v1/web/comment/list")
+                        || url.contains("/aweme/v1/web/comment/reply/list")) {
                     return interceptCommentRequest(url, request.getRequestHeaders());
                 }
-                return null;
+                // 审查修复：评论隐藏页此前没走桌面布局拦截，主文档仍是
+                // 手机窄屏、评论区形态不对；与登录页一样解析前注入 1280。
+                return desktopDocumentResponse(request);
             }
 
             @Override
@@ -665,7 +676,11 @@ public class DouyinWeb {
                 "'[class*=\"CommentList\"]','[class*=\"commentList\"]'];" +
                 "for(var s=0;s<sels.length;s++){var els=document.querySelectorAll(sels[s]);" +
                 "for(var i=0;i<els.length;i++){els[i].scrollTop=els[i].scrollHeight;}}" +
+                "var tabs=document.querySelectorAll('[data-e2e=\"feed-comment-icon\"],[data-e2e=\"comment-icon\"],button,div,span');" +
+                "for(var t=0;t<tabs.length;t++){var tt=(tabs[t].textContent||'').trim();" +
+                "if(tt==='全部评论'||tt==='评论'){try{tabs[t].click();}catch(e){}break;}}" +
                 "window.scrollTo(0,document.documentElement.scrollHeight);" +
+                "try{window.dispatchEvent(new Event('scroll'));}catch(e){}" +
                 "var all=document.querySelectorAll('div');" +
                 "for(var j=0;j<all.length;j++){var e=all[j];" +
                 "if(e.scrollHeight>e.clientHeight+200&&e.clientHeight>200){" +
@@ -682,24 +697,41 @@ public class DouyinWeb {
             conn.setConnectTimeout(10000);
             conn.setReadTimeout(15000);
             conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", DESKTOP_UA);
-            conn.setRequestProperty("Referer", "https://www.douyin.com/");
-            conn.setRequestProperty("Accept", "application/json, text/plain, */*");
+            // 审查修复：先透传页面请求头（跳过 Cookie 避免与登录态重复拼接），
+            // 再用本机 Cookie 存储的登录态覆盖，确保 sessionid 等真正带上。
             if (reqHeaders != null) {
                 for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
                     String k = e.getKey();
                     if (k == null) continue;
                     String lk = k.toLowerCase();
                     if (lk.equals("host") || lk.equals("content-length")
-                            || lk.equals("accept-encoding")) continue;
+                            || lk.equals("accept-encoding") || lk.equals("cookie")) continue;
                     conn.setRequestProperty(k, e.getValue());
                 }
             }
+            conn.setRequestProperty("User-Agent", DESKTOP_UA);
+            conn.setRequestProperty("Referer", "https://www.douyin.com/");
+            conn.setRequestProperty("Accept", "application/json, text/plain, */*");
             String cookie = CookieManager.getInstance().getCookie(url);
+            if (cookie == null || cookie.length() == 0) {
+                cookie = CookieManager.getInstance().getCookie("https://www.douyin.com/");
+            }
             if (cookie != null && cookie.length() > 0) {
                 conn.setRequestProperty("Cookie", cookie);
             }
             int status = conn.getResponseCode();
+            Map<String, List<String>> respCookieHeaders = conn.getHeaderFields();
+            if (respCookieHeaders != null) {
+                for (Map.Entry<String, List<String>> e : respCookieHeaders.entrySet()) {
+                    if (e.getKey() != null && e.getKey().equalsIgnoreCase("Set-Cookie")
+                            && e.getValue() != null) {
+                        for (String v : e.getValue()) {
+                            CookieManager.getInstance().setCookie(url, v);
+                        }
+                    }
+                }
+                CookieManager.getInstance().flush();
+            }
             InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
             byte[] body = readAll(in);
             if (in != null) in.close();
@@ -780,7 +812,8 @@ public class DouyinWeb {
                     for (int j = 0; j < imageList.length(); j++) {
                         JSONObject im = imageList.optJSONObject(j);
                         if (im == null) continue;
-                        String u = firstUrlOf(im.optJSONObject("origin_url"));
+                        String u = firstUrlOf(im);
+                        if (u.length() == 0) u = firstUrlOf(im.optJSONObject("origin_url"));
                         if (u.length() == 0) u = firstUrlOf(im.optJSONObject("download_url"));
                         if (u.length() == 0) u = firstUrlOf(im.optJSONObject("medium_url"));
                         if (u.length() == 0) u = firstUrlOf(im.optJSONObject("crop_url"));

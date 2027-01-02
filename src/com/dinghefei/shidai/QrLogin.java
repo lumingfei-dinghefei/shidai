@@ -1,6 +1,8 @@
 package com.dinghefei.shidai;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.ContentValues;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -93,7 +95,7 @@ public class QrLogin {
             + "return '';}"
             + "function anchor(){var els=document.querySelectorAll('div,span,p');var best=null;"
             + "for(var j=0;j<els.length;j++){var e=els[j];if(!vis(e))continue;"
-            + "if(txt(e)==='扫码登录'){var r=e.getBoundingClientRect();"
+            + "if(txt(e)==='扫码登录'||txt(e)==='手机刷脸验证'||txt(e)==='刷脸验证'){var r=e.getBoundingClientRect();"
             + "if(!best||r.width<best.r.width)best={e:e,r:r};}}return best;}"
             + "function findQr(){var an=anchor();"
             + "var els=document.querySelectorAll('img,canvas,div,span,i');var cands=[];"
@@ -103,7 +105,7 @@ public class QrLogin {
             + "if(Math.abs(r.width-r.height)>r.width*0.2)continue;"
             + "var m=meta(e),a=anc(e),score=0;"
             + "if(/qr[-_ ]?code|qrcode|scan[-_ ]?code/i.test(m))score+=8;"
-            + "if(/二维码|扫码登录|扫一扫登录|打开抖音扫|打开微博扫|扫码/.test(a))score+=6;"
+            + "if(/二维码|扫码登录|扫一扫登录|打开抖音扫|打开微博扫|扫码|手机刷脸验证|刷脸验证/.test(a))score+=6;"
             + "if(e.tagName==='IMG'||e.tagName==='CANVAS')score+=3;"
             + "if(Math.abs(r.width-r.height)<r.width*0.12)score+=2;"
             + "if(r.width>=90&&r.width<=380)score+=1;"
@@ -273,7 +275,7 @@ public class QrLogin {
             + "function txt(e){return ((e.innerText||e.textContent||'')+'').replace(/\\s+/g,' ').trim();}"
             + "function scan(doc,ox,oy){"
             + " var an=null,ae=doc.querySelectorAll('div,span,p');"
-            + " for(var t=0;t<ae.length;t++){if(vis(ae[t])&&txt(ae[t])==='扫码登录'){"
+            + " for(var t=0;t<ae.length;t++){if(vis(ae[t])&&(txt(ae[t])==='扫码登录'||txt(ae[t])==='手机刷脸验证'||txt(ae[t])==='刷脸验证')){"
             + "  var ar=ae[t].getBoundingClientRect();"
             + "  if(!an||ar.width<an.width)an=ar;}}"
             + " var els=doc.querySelectorAll('img,canvas,div');"
@@ -285,7 +287,7 @@ public class QrLogin {
             + "  var a='',p=e;"
             + "  for(var i=0;i<5&&p;i++){a+=txt(p).slice(0,200)+' ';p=p.parentElement;}"
             + "  var score=0;"
-            + "  if(/二维码|扫码登录|扫一扫|打开抖音扫|打开微博扫/.test(a))score+=6;"
+            + "  if(/二维码|扫码登录|扫一扫|打开抖音扫|打开微博扫|手机刷脸验证|刷脸验证/.test(a))score+=6;"
             + "  if(e.tagName==='IMG'||e.tagName==='CANVAS')score+=3;"
             + "  if(r.width>=90&&r.width<=380)score+=1;"
             + "  if(an){var dx=(r.left+r.width/2)-(an.left+an.width/2);"
@@ -407,6 +409,12 @@ public class QrLogin {
     private Runnable loginPoller = null;
     private Runnable qrPoller = null;
     private TextView diagView = null;
+    private View diagSection = null;
+    private boolean diagVisible = false;
+    private int titleTapCount = 0;
+    private long titleTapFirstMs = 0;
+    private boolean verifyPending = false;
+    private boolean faceQrShown = false;
     private final StringBuilder diagLog = new StringBuilder();
     private String lastDiag = "";
     private boolean mobileUaTried = false;
@@ -481,6 +489,11 @@ public class QrLogin {
         this.pageLoggedConfirmed = false;
         this.faceOptionClicked = false;
         this.faceOptionWarned = false;
+        this.diagVisible = false;
+        this.titleTapCount = 0;
+        this.titleTapFirstMs = 0;
+        this.verifyPending = false;
+        this.faceQrShown = false;
         diagLog.setLength(0);
 
         container = new FrameLayout(activity);
@@ -578,12 +591,25 @@ public class QrLogin {
         title.setTextSize(18);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.rgb(22, 35, 60));
+        // 诊断日志默认隐藏：连点标题 5 下显示/隐藏（防普通用户误看日志）
+        title.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                long now = System.currentTimeMillis();
+                if (now - titleTapFirstMs > 2500) { titleTapFirstMs = now; titleTapCount = 0; }
+                titleTapCount++;
+                if (titleTapCount >= 5) {
+                    titleTapCount = 0;
+                    titleTapFirstMs = 0;
+                    setDiagVisible(!diagVisible);
+                }
+            }
+        });
         bar.addView(title, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button close = new Button(activity);
         close.setText("关闭");
         close.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { finish(false); }
+            @Override public void onClick(View v) { confirmClose(); }
         });
         bar.addView(close);
         panel.addView(bar);
@@ -668,20 +694,25 @@ public class QrLogin {
         visualHint.setPadding(dp(16), 0, dp(16), dp(4));
         panel.addView(visualHint);
 
+        LinearLayout diagBox = new LinearLayout(activity);
+        diagBox.setOrientation(LinearLayout.VERTICAL);
+        diagBox.setVisibility(View.GONE);
+        diagSection = diagBox;
         TextView diagTitle = new TextView(activity);
         diagTitle.setText("诊断日志（出不来时截图这一块发给 EVA）");
         diagTitle.setTextSize(12);
         diagTitle.setTextColor(Color.rgb(120, 130, 145));
         diagTitle.setPadding(dp(16), dp(6), dp(16), dp(2));
-        panel.addView(diagTitle);
+        diagBox.addView(diagTitle);
         diagView = new TextView(activity);
         diagView.setTextSize(11);
         diagView.setTextColor(Color.rgb(90, 100, 115));
         diagView.setPadding(dp(16), dp(2), dp(16), dp(6));
         ScrollView diagScroll = new ScrollView(activity);
         diagScroll.addView(diagView);
-        panel.addView(diagScroll, new LinearLayout.LayoutParams(
+        diagBox.addView(diagScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(110)));
+        panel.addView(diagBox);
         fallbackButton = new Button(activity);
         fallbackButton.setText("二维码没出来，改用网页登录");
         fallbackButton.setVisibility(View.GONE);
@@ -721,7 +752,7 @@ public class QrLogin {
         Button visualClose = new Button(activity);
         visualClose.setText("关闭");
         visualClose.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { finish(false); }
+            @Override public void onClick(View v) { confirmClose(); }
         });
         visualTop.addView(visualClose);
         visualBar.addView(visualTop);
@@ -730,6 +761,7 @@ public class QrLogin {
         visualLogView.setTextColor(Color.rgb(190, 215, 255));
         visualLogView.setMaxLines(6);
         visualLogView.setGravity(Gravity.BOTTOM);
+        visualLogView.setVisibility(View.GONE);
         visualBar.addView(visualLogView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(96)));
         FrameLayout.LayoutParams vbp = new FrameLayout.LayoutParams(
@@ -804,7 +836,7 @@ public class QrLogin {
                                 });
                         // 弹窗出现后才截图裁剪兜底，静等页面自己把码加载出来
                         long nowMs = System.currentTimeMillis();
-                        if (!qrFound && popupLogged && nowMs - lastCropMs > 2000) {
+                        if ((!qrFound || (verifyPending && !faceQrShown)) && popupLogged && nowMs - lastCropMs > 2000) {
                             lastCropMs = nowMs;
                             webView.evaluateJavascript(QR_RECT_JS,
                                     new ValueCallback<String>() {
@@ -814,7 +846,7 @@ public class QrLogin {
                                     });
                         }
                     }
-                    mainHandler.postDelayed(this, qrFound ? QR_REFRESH_POLL_MS : QR_POLL_MS);
+                    mainHandler.postDelayed(this, (qrFound && !verifyPending) ? QR_REFRESH_POLL_MS : QR_POLL_MS);
                     return;
                 }
                 webView.evaluateJavascript(API_STATE_JS, new ValueCallback<String>() {
@@ -960,6 +992,23 @@ public class QrLogin {
         if (progressBar != null) progressBar.setVisibility(View.GONE);
         if (saveButton != null) saveButton.setEnabled(true);
         if (fallbackButton != null) fallbackButton.setVisibility(View.GONE);
+        if (verifyPending && isDouyin()) {
+            // 双重验证刷脸二维码已同步提取回卡片：不用停在可视页，
+            // 保存到相册去抖音扫一扫选图刷脸，完事切回点「我已登录」。
+            boolean firstFace = !faceQrShown;
+            faceQrShown = true;
+            if (statusView != null) {
+                statusView.setText("双重验证：刷脸二维码已提取到卡片。保存后去抖音扫一扫选相册图刷脸，验证完切回点「我已登录」。");
+            }
+            if (firstFace) {
+                logDiag("登录确认:刷脸二维码已同步提取回卡片，可保存扫码刷脸");
+                if (visualMode) setVisualMode(false);
+                Toast.makeText(activity,
+                        "刷脸二维码已提取到卡片，保存后去抖音扫一扫选图刷脸",
+                        Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (statusView != null) {
             statusView.setText(wasLoggedIn
                     ? "扫码确认后切回拾袋即可。"
@@ -996,6 +1045,8 @@ public class QrLogin {
         pageLoggedConfirmed = false;
         faceOptionClicked = false;
         faceOptionWarned = false;
+        verifyPending = false;
+        faceQrShown = false;
         qrStartMs = System.currentTimeMillis();
         lastCropMs = 0;
         logDiag("刷新:桌面UA重新加载" + (isDouyin() ? "jingxuan页，页面稳了再点登录、没弹窗补点" : ""));
@@ -1018,7 +1069,7 @@ public class QrLogin {
         webView.setFocusableInTouchMode(on);
         if (on) webView.requestFocus();
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) webView.getLayoutParams();
-        lp.topMargin = on ? dp(150) : 0;
+        lp.topMargin = on ? dp(diagVisible ? 150 : 64) : 0;
         webView.setLayoutParams(lp);
         if (on) {
             updateVisualLog();
@@ -1028,6 +1079,37 @@ public class QrLogin {
         } else {
             logDiag("可视诊断:已返回二维码卡片");
         }
+    }
+
+    /** 诊断日志显隐：卡片日志区 + 可视模式日志条一起，默认隐藏。 */
+    private void setDiagVisible(boolean on) {
+        diagVisible = on;
+        if (diagSection != null) diagSection.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (visualLogView != null) visualLogView.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (visualBar != null) {
+            FrameLayout.LayoutParams vbp = (FrameLayout.LayoutParams) visualBar.getLayoutParams();
+            if (vbp != null) { vbp.height = dp(on ? 150 : 64); visualBar.setLayoutParams(vbp); }
+        }
+        if (visualMode && webView != null) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) webView.getLayoutParams();
+            lp.topMargin = dp(on ? 150 : 64);
+            webView.setLayoutParams(lp);
+        }
+        Toast.makeText(activity, on ? "诊断日志已显示，再连点标题 5 下隐藏" : "诊断日志已隐藏",
+                Toast.LENGTH_SHORT).show();
+    }
+
+    /** 关闭=关整个登录界面，未完成要重新登录；先确认防误触。返回卡片不走这里。 */
+    private void confirmClose() {
+        if (container == null) return;
+        new AlertDialog.Builder(activity)
+                .setTitle("关闭" + appName + "登录？")
+                .setMessage("「关闭」会关掉整个登录界面。还没登录完成的话，之后要重新扫码登录一遍。只是想回二维码卡片，请点「返回卡片」。")
+                .setNegativeButton("继续登录", null)
+                .setPositiveButton("确认关闭", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) { finish(false); }
+                })
+                .show();
     }
 
     private void updateVisualLog() {
@@ -1147,7 +1229,7 @@ public class QrLogin {
 
     // ---------- 路线三：截图裁剪弹窗二维码区域（兜底） ----------
     private void handleQrRect(String value) {
-        if (container == null || webView == null || qrFound || value == null) return;
+        if (container == null || webView == null || (qrFound && !(verifyPending && !faceQrShown)) || value == null) return;
         String result;
         try {
             Object parsed = new JSONTokener(value).nextValue();
@@ -1314,8 +1396,12 @@ public class QrLogin {
         String kind = f[1];
         String detail = f.length > 2 ? f[2] : "";
         if ("verify".equals(kind)) {
-            String msg = appName + "要求" + detail + "：已切到可视页面并自动选「手机刷脸验证」，"
-                    + "请本人完成刷脸；验证完点返回卡片，再点「我已登录」确认保存。";
+            verifyPending = true;
+            // 刷脸二维码同步提取回卡片：放宽出码等待，轮询继续找新二维码
+            qrDeadline = Math.max(qrDeadline, System.currentTimeMillis() + QR_TIMEOUT_MS);
+            String msg = appName + "要求" + detail + "：已自动选「手机刷脸验证」，"
+                    + "刷脸二维码会同步提取回卡片，保存后去抖音扫一扫选图刷脸；"
+                    + "验证完切回点「我已登录」确认保存。";
             if (!detail.equals(verifyWarnedKey)) {
                 verifyWarnedKey = detail;
                 logDiag("登录确认:检测到验证要求「" + detail + "」，自动切可视页面选手机刷脸验证");
@@ -1492,6 +1578,7 @@ public class QrLogin {
         fallbackButton = null;
         loggedButton = null;
         diagView = null;
+        diagSection = null;
         panel = null;
         visualBar = null;
         visualLogView = null;
@@ -1512,7 +1599,7 @@ public class QrLogin {
     public boolean handleBack() {
         if (container != null) {
             if (visualMode) { setVisualMode(false); return true; }
-            finish(false);
+            confirmClose();
             return true;
         }
         return false;
@@ -1536,6 +1623,7 @@ public class QrLogin {
         fallbackButton = null;
         loggedButton = null;
         diagView = null;
+        diagSection = null;
         panel = null;
         visualBar = null;
         visualLogView = null;

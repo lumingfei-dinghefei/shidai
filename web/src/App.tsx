@@ -76,10 +76,18 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 4.1";
+const VERSION = "拾袋应用版 4.2";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "4.2",
+    items: [
+      "抖音登录收尾：诊断日志默认隐藏，连点「抖音二维码登录」标题 5 下才显示/隐藏；已登录时平台登录页不再显示「登录抖音」，改为「查看抖音」（打开已登录网页）+「退出登录」",
+      "双重验证刷脸二维码同步提取回卡片界面显示，可保存到相册去抖音扫一扫选图刷脸，不必停在可视页面；「关闭」会先弹确认提醒关闭整个界面、未完成需重新登录，「返回卡片」不关闭防误触",
+      "评论区图片提取链路审查修复：抓评论前先恢复本地保存的登录态、隐藏页改真实尺寸并走桌面布局、评论请求 Cookie 登录态去重后真正带上（含回复评论接口与图片字段兜底），登录后拿评论图更稳",
+    ],
+  },
   {
     version: "4.1",
     items: [
@@ -4194,17 +4202,19 @@ function PlatformLoginPage(props: {
           <span className="rounded-full bg-[var(--theme-soft)] px-2 py-0.5 text-xs font-extrabold text-[var(--dim)]">未登录</span>
         )}
       </p>
-      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{desc}</p>
+      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+        {loggedIn ? `已登录${name}，登录态只存在这台手机本地。点「查看${name}」打开已登录网页确认状态，详情页点「评论区图片」即可扫评论图；不用时可退出登录清除。` : desc}
+      </p>
       {loggedIn !== null && (
         <div className="mt-3 flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void (onQrLogin ?? onLogin)()}
+            onClick={() => void (loggedIn ? onLogin() : (onQrLogin ?? onLogin)())}
             className="flex-1 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white"
           >
-            登录{name}
+            {loggedIn ? `查看${name}` : `登录${name}`}
           </button>
-          {onQrLogin && (
+          {!loggedIn && onQrLogin && (
             <button
               type="button"
               onClick={() => void onLogin()}
@@ -4258,7 +4268,7 @@ function PlatformLoginPage(props: {
           const ok = await douyinOpenLogin();
           setDyLoggedIn(ok);
           setConfirmLogout("");
-          props.showToast(ok ? "抖音登录态已保存。" : "还没登录抖音。");
+          props.showToast(ok ? (dyLoggedIn ? "已回到拾袋，抖音仍是登录状态。" : "抖音登录态已保存。") : "还没登录抖音。");
         },
         async () => {
           const ok = await douyinOpenQrLogin();
@@ -4281,7 +4291,7 @@ function PlatformLoginPage(props: {
           const ok = await weiboOpenLogin();
           setWbLoggedIn(ok);
           setConfirmLogout("");
-          props.showToast(ok ? "微博登录成功。" : "还没登录微博。");
+          props.showToast(ok ? (wbLoggedIn ? "已回到拾袋，微博仍是登录状态。" : "微博登录成功。") : "还没登录微博。");
         },
         async () => {
           const ok = await weiboOpenQrLogin();
