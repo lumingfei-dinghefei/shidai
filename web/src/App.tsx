@@ -76,10 +76,16 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 4.0";
+const VERSION = "拾袋应用版 4.1";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "4.1",
+    items: [
+      "抖音登录双重验证处理：实测扫码后会弹「登录双重验证」，选项有接收短信验证码、手机刷脸验证、验证登录密码、发送短信验证；现在检测到双重验证就自动切到可视页面、自动点「手机刷脸验证」（优先刷脸，其次人脸认证，只点一次不反复点），提示本人完成刷脸，验证完返回卡片点「我已登录」确认保存登录态",
+    ],
+  },
   {
     version: "4.0",
     items: [

@@ -308,7 +308,7 @@ public class QrLogin {
             + "return 'RECT|'+b.x+'|'+b.y+'|'+b.w+'|'+b.h+'|'+innerWidth+'|'+innerHeight;"
             + "})()";
 
-    /** 登录后状态探测：人脸/风险验证、已扫码待确认、页面已登录，只报告不点击。 */
+    /** 登录后状态探测：登录双重验证/人脸/风险验证、已扫码待确认、页面已登录，只报告不点击。 */
     static final String LOGIN_STATE_JS = "(function(){"
             + "function vis(e){var r=e.getBoundingClientRect();var st=getComputedStyle(e);"
             + "return r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden';}"
@@ -317,7 +317,7 @@ public class QrLogin {
             + "var els=doc.querySelectorAll('button,a,[role=\"button\"],div,span,p,li');"
             + "for(var i=0;i<els.length;i++){var e=els[i];if(!vis(e))continue;"
             + "var r=e.getBoundingClientRect(),t=txt(e);if(!t||t.length>120)continue;"
-            + "var vm=t.match(/人脸验证|刷脸验证|实名认证|身份验证|安全验证|风险验证|账号存在风险|存在风险|请完成验证|完成验证后|验证身份|滑块验证|拼图验证/);"
+            + "var vm=t.match(/登录双重验证|双重验证|手机刷脸验证|人脸验证|刷脸验证|实名认证|身份验证|安全验证|风险验证|账号存在风险|存在风险|请完成验证|完成验证后|验证身份|滑块验证|拼图验证/);"
             + "if(vm&&!out.verify)out.verify=vm[0];"
             + "var sm=t.match(/已扫码|扫码成功|扫描成功|请在手机上确认|在抖音上确认|确认登录/);"
             + "if(sm&&!out.scanned)out.scanned=sm[0];"
@@ -342,7 +342,7 @@ public class QrLogin {
             + "return 'STATE|waiting|登录按钮'+(o.loginBtn?'有':'无')+'弹窗'+(o.dialog?'有':'无');"
             + "})()";
 
-    /** 风险验证弹窗里自动点「人脸认证」选项（之后人脸由用户本人完成）。 */
+    /** 双重/风险验证弹窗里自动点刷脸选项：优先「手机刷脸验证」，其次人脸认证（之后由用户本人完成）。 */
     static final String FACE_CLICK_JS = "(function(){"
             + "function vis(e){var r=e.getBoundingClientRect();var st=getComputedStyle(e);"
             + "return r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden';}"
@@ -351,9 +351,11 @@ public class QrLogin {
             + "var best=null,bs=-999;"
             + "for(var i=0;i<els.length;i++){var e=els[i];if(!vis(e))continue;"
             + "var r=e.getBoundingClientRect(),t=txt(e);"
-            + "if(!t||t.length>40)continue;"
-            + "if(!/人脸认证|人脸识别|刷脸认证|刷脸验证|人脸验证/.test(t))continue;"
+            + "if(!t||t.length>60)continue;"
+            + "if(!/手机刷脸验证|人脸认证|人脸识别|刷脸认证|刷脸验证|人脸验证/.test(t))continue;"
             + "var score=100-t.length;"
+            + "if(t==='手机刷脸验证')score+=80;else if(t.indexOf('手机刷脸验证')>=0)score+=60;"
+            + "else if(/人脸认证|人脸识别/.test(t))score+=40;else if(/刷脸/.test(t))score+=30;"
             + "if(e.tagName==='BUTTON'||e.tagName==='A')score+=20;"
             + "if(r.width>=60&&r.width<=520&&r.height>=28&&r.height<=160)score+=10;"
             + "if(score>bs){bs=score;best={e:e,t:t};}}"
@@ -423,6 +425,8 @@ public class QrLogin {
     private String lastLoginState = "";
     private String verifyWarnedKey = "";
     private boolean pageLoggedConfirmed = false;
+    private boolean faceOptionClicked = false;
+    private boolean faceOptionWarned = false;
     private int pageFinishCount = 0;
 
     public QrLogin(Activity activity, FrameLayout root) {
@@ -475,6 +479,8 @@ public class QrLogin {
         this.lastLoginState = "";
         this.verifyWarnedKey = "";
         this.pageLoggedConfirmed = false;
+        this.faceOptionClicked = false;
+        this.faceOptionWarned = false;
         diagLog.setLength(0);
 
         container = new FrameLayout(activity);
@@ -988,6 +994,8 @@ public class QrLogin {
         lastLoginState = "";
         verifyWarnedKey = "";
         pageLoggedConfirmed = false;
+        faceOptionClicked = false;
+        faceOptionWarned = false;
         qrStartMs = System.currentTimeMillis();
         lastCropMs = 0;
         logDiag("刷新:桌面UA重新加载" + (isDouyin() ? "jingxuan页，页面稳了再点登录、没弹窗补点" : ""));
@@ -1306,12 +1314,11 @@ public class QrLogin {
         String kind = f[1];
         String detail = f.length > 2 ? f[2] : "";
         if ("verify".equals(kind)) {
-            String msg = appName + "要求" + detail + "：请去" + appName
-                    + " App 按提示完成人脸/安全验证，或点下方网页登录完成验证；"
-                    + "验证完切回拾袋点「我已登录」。";
+            String msg = appName + "要求" + detail + "：已切到可视页面并自动选「手机刷脸验证」，"
+                    + "请本人完成刷脸；验证完点返回卡片，再点「我已登录」确认保存。";
             if (!detail.equals(verifyWarnedKey)) {
                 verifyWarnedKey = detail;
-                logDiag("登录确认:检测到验证要求「" + detail + "」，已提醒完成人脸/安全验证");
+                logDiag("登录确认:检测到验证要求「" + detail + "」，自动切可视页面选手机刷脸验证");
                 Toast.makeText(activity, msg, Toast.LENGTH_LONG).show();
             } else if (manual) {
                 Toast.makeText(activity, msg, Toast.LENGTH_LONG).show();
@@ -1321,13 +1328,14 @@ public class QrLogin {
                 fallbackButton.setText("去网页登录完成验证");
                 fallbackButton.setVisibility(View.VISIBLE);
             }
-            // 扫码后网页弹风险验证弹窗：自动切到可视页面让他操作，
-            // 自动点「人脸认证」选项（能点就点），之后人脸由他本人完成。
+            // 扫码后网页弹登录双重验证/风险验证弹窗：自动切到可视页面让他操作，
+            // 自动点「手机刷脸验证」（优先）或人脸认证选项，之后由他本人完成。
+            // 只点一次，避免轮询反复点击把验证流程点乱。
             if (!visualMode) {
                 setVisualMode(true);
-                logDiag("登录确认:已自动切到可视页面，请在页面里选人脸认证并本人完成人脸");
+                logDiag("登录确认:已自动切到可视页面，自动选手机刷脸验证，请本人完成刷脸");
             }
-            if (webView != null) {
+            if (webView != null && !faceOptionClicked) {
                 webView.evaluateJavascript(FACE_CLICK_JS, new ValueCallback<String>() {
                     @Override public void onReceiveValue(String value) {
                         String r;
@@ -1336,15 +1344,17 @@ public class QrLogin {
                             r = parsed == null ? "" : String.valueOf(parsed);
                         } catch (Exception e) { return; }
                         if (r.startsWith("CLICKED|")) {
+                            faceOptionClicked = true;
                             logDiag("登录确认:已自动点「" + r.substring(8)
-                                    + "」，请本人对着手机完成人脸验证");
+                                    + "」，请本人对着手机完成刷脸验证");
                             Toast.makeText(activity,
-                                    "已选人脸认证，请本人完成人脸验证，完成后点返回卡片再点「我已登录」",
+                                    "已选手机刷脸验证，请本人完成刷脸，完成后点返回卡片再点「我已登录」",
                                     Toast.LENGTH_LONG).show();
-                        } else {
-                            logDiag("登录确认:没找到可自动点的人脸选项，请在页面里自己选人脸认证");
+                        } else if (!faceOptionWarned) {
+                            faceOptionWarned = true;
+                            logDiag("登录确认:没找到可自动点的刷脸选项，请在页面里自己选「手机刷脸验证」");
                             Toast.makeText(activity,
-                                    "请在页面里选「人脸认证」，本人完成人脸验证",
+                                    "请在页面里选「手机刷脸验证」，本人完成刷脸",
                                     Toast.LENGTH_LONG).show();
                         }
                     }
