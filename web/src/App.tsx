@@ -65,7 +65,7 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 1.5";
+const VERSION = "拾袋应用版 1.6";
 
 // ---------- 解析超时自动取消 + 手动中断 ----------
 // 单条/批量每条最多等 75 秒；到点自动取消，不再一直试。
@@ -1852,7 +1852,7 @@ function BatchTab(props: {
           {oneClickBusy ? "正在下载…" : `一键下载全部视频/图集+音频（${videoAudioSelected.length} 条）`}
         </button>
         <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-          每条一起下：视频条下视频+音频（有背景音乐直链就下原音乐，没有就从视频提取音频），图集条下全部图片+背景音乐。浏览器若问是否允许多个下载，选「允许」。
+          每条一起下：视频条下视频+音频（有背景音乐直链就下原音乐，没有就从视频提取音频），图集条下全部图片+背景音乐。
         </p>
         <DownloadSteps steps={oneClickSteps} />
       </section>
@@ -2739,9 +2739,9 @@ function DetailSheet(props: {
           </div>
         ) : (
           <>
-            {isImages && r.images.length > 0 ? (
+            {isImages && r.images.length === 1 ? (
               <GalleryPreview images={r.images} onOpen={setLightboxIndex} />
-            ) : (
+            ) : isImages && r.images.length > 1 ? null : (
               <>
                 {(() => {
                   const direct = playingFormatUrl || r.videoUrl;
@@ -2779,7 +2779,16 @@ function DetailSheet(props: {
               </>
             )}
             {r.images.length > 1 && (
-              <div className="mt-3 grid grid-cols-3 gap-2">
+              <>
+              <div className="mb-2 flex items-center gap-2">
+                <span className="text-sm font-bold">已选 {selectedList.length} / {r.images.length} 张</span>
+                <button type="button" onClick={() => setSelectedImages(new Set(r.images.map((_, i) => i)))}
+                  className="rounded-full border-2 border-[var(--ink)] bg-white px-3 py-1 text-sm font-bold">全选</button>
+                <button type="button" onClick={() => setSelectedImages(new Set())}
+                  className="rounded-full border-2 border-[var(--border)] bg-white px-3 py-1 text-sm font-bold text-[var(--dim)]">全不选</button>
+                <span className="ml-auto text-xs text-[var(--dim)]">点图预览 · 点↓只下这张</span>
+              </div>
+              <div className={`grid gap-2 ${r.images.length <= 6 ? "grid-cols-2" : "grid-cols-3"}`}>
                 {r.images.map((src, i) => {
                   const picked = selectedImages.has(i);
                   return (
@@ -2794,7 +2803,7 @@ function DetailSheet(props: {
                           src={src}
                           alt={`图集第 ${i + 1} 张`}
                           referrerPolicy="no-referrer"
-                          className={`aspect-square w-full rounded-2xl border-2 object-cover ${
+                          className={`${r.images.length <= 6 ? "aspect-[3/4]" : "aspect-square"} w-full rounded-2xl border-2 object-cover ${
                             picked ? "border-[var(--ink)]" : "border-[var(--border)] opacity-45"
                           }`}
                           onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
@@ -2809,20 +2818,170 @@ function DetailSheet(props: {
                         aria-checked={picked}
                         aria-label={`${picked ? "取消选择" : "选择"}第 ${i + 1} 张图片`}
                         onClick={() => toggleImage(i)}
-                        className={`absolute right-1.5 top-1.5 flex h-7 w-7 items-center justify-center rounded-full border-2 border-[var(--ink)] ${
-                          picked ? "bg-[var(--theme)] text-[var(--ink)]" : "bg-white/90 text-transparent"
+                        style={{ width: 30, height: 30, minWidth: 30, minHeight: 30, padding: 0, flex: "none", boxSizing: "border-box", borderRadius: "50%" }}
+                        className={`absolute right-1.5 top-1.5 flex items-center justify-center border-2 shadow ${
+                          picked ? "border-white bg-[#2f7fd0] text-white" : "border-white/90 bg-black/35 text-transparent"
                         }`}
                       >
                         <Check size={16} strokeWidth={3.5} aria-hidden />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`只下载第 ${i + 1} 张图片`}
+                        onClick={() => props.guardedDownload(src, mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "图集", url: src, fallbackExt: "jpg", suffix: `_${i + 1}` }), "图片")}
+                        className="absolute bottom-1.5 right-1.5 flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-white text-[var(--ink)]"
+                      >
+                        <Download size={17} aria-hidden />
                       </button>
                     </div>
                   );
                 })}
               </div>
+              </>
             )}
             {!r.videoUrl && r.images.length === 0 && r.cover && (
               <img src={r.cover} alt="封面" referrerPolicy="no-referrer" className="max-h-[50vh] w-full rounded-3xl border-2 border-[var(--ink)] object-cover" />
             )}
+
+            <section className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
+              {(r.videoUrl || r.musicUrl || r.images.length > 0) && (
+                <div className="pb-3">
+                  <button
+                    type="button"
+                    onClick={oneClickDownload}
+                    disabled={
+                      oneClickBusy ||
+                      (isImages && selectedList.length === 0 && !(includeMusic && r.musicUrl))
+                    }
+                    className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-4 text-lg font-extrabold text-white disabled:opacity-50"
+                  >
+                    <Download size={20} aria-hidden />
+                    {oneClickBusy
+                      ? "正在下载…"
+                      : isImages
+                        ? selectedList.length === 0
+                          ? includeMusic && r.musicUrl
+                            ? "下载背景音乐"
+                            : "先勾选要下载的图片"
+                          : `下载选中的 ${selectedList.length} 张${includeMusic && r.musicUrl ? "+音乐" : ""}`
+                        : r.videoUrl
+                          ? "一键下载视频+音频"
+                          : "一键下载音频"}
+                  </button>
+                  <p className="mt-2 text-center text-xs leading-relaxed text-[var(--dim)]">
+                    {isImages && r.images.length > 1 && "勾选要下的图，点上面按钮一次保存。"}
+                    {isImages && r.images.length <= 1 && r.musicUrl && "点一次，图片和背景音乐一起保存到手机。"}
+                    {isImages && r.images.length <= 1 && !r.musicUrl && "点一次把图片保存到手机。"}
+                    {!isImages && r.videoUrl && r.musicUrl && "点一次，视频和背景音乐两个文件一起保存到手机。"}
+                    {!isImages && r.videoUrl && !r.musicUrl && "这条没有背景音乐直链，点一次保存视频，并从视频里提取音频一起保存。"}
+                    {!isImages && !r.videoUrl && r.musicUrl && "点一次把音频保存到手机。"}
+                  </p>
+                  <DownloadSteps steps={oneClickSteps} />
+                </div>
+              )}
+              {r.videoUrl && (
+                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
+                  <span className="font-semibold">{isHls ? "视频（m3u8 流）" : "视频"}</span>
+                  <ThemeButton
+                    label="下载视频"
+                    icon={Download}
+                    onClick={() =>
+                      props.guardedDownload(
+                        r.videoUrl,
+                        mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "拾袋视频", url: r.videoUrl, fallbackExt: "mp4" }),
+                        "视频",
+                      )
+                    }
+                  />
+                </div>
+              )}
+              {r.musicUrl && (
+                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
+                  <span className="min-w-0">
+                    <span className="block font-semibold">背景音乐</span>
+                    {r.musicTitle && <span className="block truncate text-sm text-[var(--dim)]">{r.musicTitle}</span>}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2">
+                    {isImages && r.images.length > 1 && (
+                      <button type="button" role="switch" aria-checked={includeMusic} aria-label="背景音乐一起下载"
+                        onClick={() => setIncludeMusic((v) => !v)} className="flex items-center gap-1.5 text-sm font-bold">
+                        一起下
+                        <span aria-hidden className={`flex h-6 w-11 items-center rounded-full border-2 border-[var(--ink)] px-0.5 ${includeMusic ? "justify-end bg-[var(--theme)]" : "justify-start bg-white"}`}>
+                          <span className="h-4 w-4 rounded-full bg-[var(--ink)]" />
+                        </span>
+                      </button>
+                    )}
+                    <ThemeButton label="复制" icon={Copy} onClick={() => props.copyText(r.musicUrl, "音乐直链")} />
+                    <ThemeButton
+                      label="下载"
+                      icon={Download}
+                      onClick={() =>
+                        props.guardedDownload(
+                          r.musicUrl,
+                          mediaFilename({ platform: r.platform, author: r.author, title: r.musicTitle || r.title, fallback: "背景音乐", url: r.musicUrl, fallbackExt: "mp3" }),
+                          "背景音乐",
+                        )
+                      }
+                    />
+                  </span>
+                </div>
+              )}
+              {r.musicUrl && (
+                <MusicPreview
+                  key={r.musicUrl}
+                  url={r.musicUrl}
+                  filename={mediaFilename({ platform: r.platform, author: r.author, title: r.musicTitle || r.title, fallback: "背景音乐", url: r.musicUrl, fallbackExt: "mp3" })}
+                />
+              )}
+              {!r.musicUrl && r.musicTitle && (
+                <div className="border-t border-[var(--border)] py-3">
+                  <span className="block font-semibold">背景音乐</span>
+                  <span className="block truncate text-sm text-[var(--dim)]">{r.musicTitle}</span>
+                  <span className="mt-1 block text-sm leading-relaxed text-[var(--dim)]">
+                    {r.videoUrl
+                      ? "平台没公开这首歌的直链，下不了原音乐；一键下载会从视频里提取音频。"
+                      : "平台没公开这首歌的直链，暂时下不了原音乐。"}
+                  </span>
+                </div>
+              )}
+              {r.cover && !isImages && (
+                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
+                  <span className="flex items-center gap-3 font-semibold">
+                    视频封面
+                    <img
+                      src={r.cover}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="h-12 w-12 rounded-xl object-cover"
+                      onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
+                    />
+                  </span>
+                  <ThemeButton
+                    label="保存"
+                    icon={Download}
+                    onClick={() =>
+                      props.guardedDownload(r.cover, mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "封面", url: r.cover, fallbackExt: "jpg", suffix: "_封面" }), "封面")
+                    }
+                  />
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => props.copyText(r.desc || r.title, "文案")}
+                className="mt-2 flex w-full items-center justify-center gap-2 rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold"
+              >
+                <Copy size={17} aria-hidden /> 复制文案
+              </button>
+              {r.videoUrl && (
+                <button
+                  type="button"
+                  onClick={() => props.copyText(r.videoUrl, "视频直链")}
+                  className="mt-2 w-full rounded-full border-2 border-[var(--ink)] px-4 py-3 font-bold"
+                >
+                  复制视频直链
+                </button>
+              )}
+            </section>
 
             <section className="mt-4 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
               <p className="flex flex-wrap items-center gap-2 text-xs font-bold">
@@ -2880,213 +3039,6 @@ function DetailSheet(props: {
                     </p>
                   )}
                 </div>
-              )}
-            </section>
-
-            <section className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
-              {(r.videoUrl || r.musicUrl || r.images.length > 0) && (
-                <div className="pb-3">
-                  {isImages && r.images.length > 1 && (
-                    <div className="mb-3 flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-bold">
-                        已选 {selectedList.length} / {r.images.length} 张
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedImages(new Set(r.images.map((_, i) => i)))}
-                        className="rounded-full border-2 border-[var(--ink)] bg-white px-3 py-1 text-sm font-bold"
-                      >
-                        全选
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedImages(new Set())}
-                        className="rounded-full border-2 border-[var(--border)] bg-white px-3 py-1 text-sm font-bold text-[var(--dim)]"
-                      >
-                        全不选
-                      </button>
-                      {r.musicUrl && (
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={includeMusic}
-                          aria-label="背景音乐一起下载"
-                          onClick={() => setIncludeMusic((v) => !v)}
-                          className="ml-auto flex items-center gap-2 text-sm font-bold"
-                        >
-                          背景音乐
-                          <span
-                            aria-hidden
-                            className={`flex h-6 w-11 items-center rounded-full border-2 border-[var(--ink)] px-0.5 ${
-                              includeMusic ? "justify-end bg-[var(--theme)]" : "justify-start bg-white"
-                            }`}
-                          >
-                            <span className="h-4 w-4 rounded-full bg-[var(--ink)]" />
-                          </span>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    onClick={oneClickDownload}
-                    disabled={
-                      oneClickBusy ||
-                      (isImages && selectedList.length === 0 && !(includeMusic && r.musicUrl))
-                    }
-                    className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-4 text-lg font-extrabold text-white disabled:opacity-50"
-                  >
-                    <Download size={20} aria-hidden />
-                    {oneClickBusy
-                      ? "正在下载…"
-                      : isImages
-                        ? selectedList.length === 0
-                          ? includeMusic && r.musicUrl
-                            ? "下载背景音乐"
-                            : "先勾选要下载的图片"
-                          : `下载选中的 ${selectedList.length} 张${includeMusic && r.musicUrl ? "+音乐" : ""}`
-                        : r.videoUrl
-                          ? "一键下载视频+音频"
-                          : "一键下载音频"}
-                  </button>
-                  <p className="mt-2 text-center text-xs leading-relaxed text-[var(--dim)]">
-                    {isImages && r.images.length > 1 && "点缩略图看大图，点右上角勾选框选要下的；只下选中的。"}
-                    {isImages && r.images.length <= 1 && r.musicUrl && "点一次，图片和背景音乐一起保存到手机。"}
-                    {isImages && r.images.length <= 1 && !r.musicUrl && "点一次把图片保存到手机。"}
-                    {!isImages && r.videoUrl && r.musicUrl && "点一次，视频和背景音乐两个文件一起保存到手机。"}
-                    {!isImages && r.videoUrl && !r.musicUrl && "这条没有背景音乐直链，点一次保存视频，并从视频里提取音频一起保存。"}
-                    {!isImages && !r.videoUrl && r.musicUrl && "点一次把音频保存到手机。"}
-                    浏览器若问是否允许多个下载，选「允许」。
-                  </p>
-                  <DownloadSteps steps={oneClickSteps} />
-                </div>
-              )}
-              {r.videoUrl && (
-                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
-                  <span className="font-semibold">{isHls ? "视频（m3u8 流）" : "视频"}</span>
-                  <ThemeButton
-                    label="下载视频"
-                    icon={Download}
-                    onClick={() =>
-                      props.guardedDownload(
-                        r.videoUrl,
-                        mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "拾袋视频", url: r.videoUrl, fallbackExt: "mp4" }),
-                        "视频",
-                      )
-                    }
-                  />
-                </div>
-              )}
-              {r.musicUrl && (
-                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
-                  <span className="min-w-0">
-                    <span className="block font-semibold">背景音乐</span>
-                    {r.musicTitle && <span className="block truncate text-sm text-[var(--dim)]">{r.musicTitle}</span>}
-                  </span>
-                  <span className="flex shrink-0 gap-2">
-                    <ThemeButton label="复制" icon={Copy} onClick={() => props.copyText(r.musicUrl, "音乐直链")} />
-                    <ThemeButton
-                      label="下载"
-                      icon={Download}
-                      onClick={() =>
-                        props.guardedDownload(
-                          r.musicUrl,
-                          mediaFilename({ platform: r.platform, author: r.author, title: r.musicTitle || r.title, fallback: "背景音乐", url: r.musicUrl, fallbackExt: "mp3" }),
-                          "背景音乐",
-                        )
-                      }
-                    />
-                  </span>
-                </div>
-              )}
-              {r.musicUrl && (
-                <MusicPreview
-                  key={r.musicUrl}
-                  url={r.musicUrl}
-                  filename={mediaFilename({ platform: r.platform, author: r.author, title: r.musicTitle || r.title, fallback: "背景音乐", url: r.musicUrl, fallbackExt: "mp3" })}
-                />
-              )}
-              {!r.musicUrl && r.musicTitle && (
-                <div className="border-t border-[var(--border)] py-3">
-                  <span className="block font-semibold">背景音乐</span>
-                  <span className="block truncate text-sm text-[var(--dim)]">{r.musicTitle}</span>
-                  <span className="mt-1 block text-sm leading-relaxed text-[var(--dim)]">
-                    {r.videoUrl
-                      ? "平台没公开这首歌的直链，下不了原音乐；一键下载会从视频里提取音频。"
-                      : "平台没公开这首歌的直链，暂时下不了原音乐。"}
-                  </span>
-                </div>
-              )}
-              {r.cover && (
-                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
-                  <span className="flex items-center gap-3 font-semibold">
-                    {isImages ? "图集封面" : "视频封面"}
-                    <img
-                      src={r.cover}
-                      alt=""
-                      referrerPolicy="no-referrer"
-                      className="h-12 w-12 rounded-xl object-cover"
-                      onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
-                    />
-                  </span>
-                  <ThemeButton
-                    label="保存"
-                    icon={Download}
-                    onClick={() =>
-                      props.guardedDownload(r.cover, mediaFilename({ platform: r.platform, author: r.author, title: r.title, fallback: "封面", url: r.cover, fallbackExt: "jpg", suffix: "_封面" }), "封面")
-                    }
-                  />
-                </div>
-              )}
-              {r.images.length > 0 && (
-                <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] py-3">
-                  <span className="font-semibold">
-                    当前图集（{r.images.length} 张，已选 {selectedList.length} 张）
-                  </span>
-                  <span className="flex shrink-0 gap-2">
-                    <ThemeButton
-                      label={`下载选中 ${selectedList.length} 张`}
-                      icon={Download}
-                      onClick={async () => {
-                        if (selectedList.length === 0) {
-                          props.showToast("先在上面勾选要下载的图片。");
-                          return;
-                        }
-                        const res = await downloadImagesAndMusic(
-                          {
-                            ...r,
-                            images: selectedList.map((i) => r.images[i] as string),
-                            imageNumbers: selectedList.map((i) => i + 1),
-                            imageTotal: r.images.length,
-                            musicUrl: "",
-                          },
-                          setOneClickSteps,
-                        );
-                        props.showToast(
-                          res.failed
-                            ? `图片下完啦：${res.saved} 张已保存，${res.failed} 张没成功，看上方每项的原因和直链。`
-                            : `选中的 ${res.saved} 张图片已保存到手机。`,
-                        );
-                      }}
-                    />
-                  </span>
-                </div>
-              )}
-              <button
-                type="button"
-                onClick={() => props.copyText(r.desc || r.title, "文案")}
-                className="mt-2 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--theme)] px-4 py-3.5 font-bold text-[var(--ink)]"
-              >
-                <Copy size={17} aria-hidden /> 复制文案
-              </button>
-              {r.videoUrl && (
-                <button
-                  type="button"
-                  onClick={() => props.copyText(r.videoUrl, "视频直链")}
-                  className="mt-2 w-full rounded-full border-2 border-[var(--ink)] px-4 py-3 font-bold"
-                >
-                  复制视频直链
-                </button>
               )}
             </section>
 
