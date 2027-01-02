@@ -46,6 +46,7 @@ import {
   shouldRemindQueue,
   startQueueSession,
   platformOfUrl,
+  prefetchAction,
   type DownloadStep,
   type QueueItem,
   type QueueSession,
@@ -74,10 +75,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 2.0";
+const VERSION = "拾袋应用版 2.1";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "2.1",
+    items: [
+      "队列后台预解析：看当前条时自动在后台解析下一条（一次一条），点「处理下一条」直接打开不用等",
+      "下一条预解析状态会显示在队列卡上；预解析失败可重试，不影响当前查看",
+    ],
+  },
   {
     version: "2.0",
     items: [
@@ -638,6 +646,19 @@ export function App() {
   const [queueSession, setQueueSession] = useState<QueueSession | null>(null);
   const queueSessionRef = useRef<QueueSession | null>(null);
   queueSessionRef.current = queueSession;
+  // 后台预解析：看当前条时只预解析队列下一条（一次一条，不并发），
+  // 结果缓存，点「处理下一条」直接打开；失败标失败可重试，不影响当前查看。
+  type PrefetchEntry = {
+    url: string;
+    status: "parsing" | "done" | "failed";
+    result: ParseResult | null;
+    reason: string;
+    jobId: string;
+    control: JobControl;
+    promise: Promise<PrefetchEntry>;
+  };
+  const prefetchRef = useRef<PrefetchEntry | null>(null);
+  const [prefetchUi, setPrefetchUi] = useState<{ url: string; status: PrefetchEntry["status"] } | null>(null);
   const [detail, setDetail] = useState<ParseResult | null>(null);
   const [batch, setBatch] = useState<BatchItem[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -1071,9 +1092,113 @@ export function App() {
     runBatchParse(items);
   }
 
+  /** 取消后台预解析（清空队列/移除该条/会话结束时调用）。 */
+  function cancelPrefetch(url?: string) {
+    const entry = prefetchRef.current;
+    if (!entry || (url && entry.url !== url)) return;
+    if (entry.status === "parsing") {
+      notifyServerCancel([entry.jobId]);
+      entry.control.cancel();
+    }
+    prefetchRef.current = null;
+    setPrefetchUi(null);
+  }
+
+  /** 后台预解析队列下一条：一次只跑一条，已有缓存/正在跑/已失败都不重复启动。 */
+  function startPrefetch(url: string) {
+    if (prefetchAction(prefetchRef.current, url) !== "start") return; // 一次一条，不并发、不重复
+    const control = createJobControl();
+    const jobId = newJobId();
+    const startedAt = Date.now();
+    const entry: PrefetchEntry = {
+      url,
+      status: "parsing",
+      result: null,
+      reason: "",
+      jobId,
+      control,
+      promise: Promise.resolve(null as unknown as PrefetchEntry),
+    };
+    entry.promise = (async (): Promise<PrefetchEntry> => {
+      try {
+        const data = await control.run(api.parseOne({ url, jobId }), PARSE_TIMEOUT_MS);
+        recordParseDuration(data.result.platform, Date.now() - startedAt);
+        entry.result = data.result;
+        entry.status = data.result.ok ? "done" : "failed";
+        entry.reason = data.result.ok ? "" : data.result.error || "没解析出来";
+        if (data.result.ok) setSessionCount((c) => c + 1);
+      } catch (e) {
+        entry.status = "failed";
+        entry.reason = isCancelled(e)
+          ? e.kind === "timeout"
+            ? "解析超时"
+            : "已取消预解析"
+          : "解析请求没发出去，检查网络再试";
+        if (isCancelled(e) && e.kind === "timeout") notifyServerCancel([jobId]);
+      }
+      if (prefetchRef.current === entry) {
+        setPrefetchUi({ url, status: entry.status });
+        invalidate();
+      }
+      return entry;
+    })();
+    prefetchRef.current = entry;
+    setPrefetchUi({ url, status: "parsing" });
+  }
+
+  /** 把预解析结果套用到当前会话条目：成功出队直接开详情，失败标记留队。 */
+  function applyPrefetched(entry: PrefetchEntry) {
+    prefetchRef.current = null;
+    setPrefetchUi(null);
+    if (entry.result?.ok) {
+      setQueue((prev) => prev.filter((q) => q.url !== entry.url));
+      setQueueSession((prev) =>
+        prev && prev.currentUrl === entry.url ? { ...prev, failed: false } : prev,
+      );
+      setDetail(entry.result);
+    } else if (entry.result) {
+      setQueue((prev) =>
+        prev.map((q) => (q.url === entry.url ? { ...q, failed: entry.reason } : q)),
+      );
+      setQueueSession((prev) =>
+        prev && prev.currentUrl === entry.url ? { ...prev, failed: true } : prev,
+      );
+      setDetail(entry.result);
+    } else {
+      setQueue((prev) =>
+        prev.map((q) => (q.url === entry.url ? { ...q, failed: entry.reason } : q)),
+      );
+      setQueueSession((prev) =>
+        prev && prev.currentUrl === entry.url ? { ...prev, failed: true } : prev,
+      );
+      setDetail(null);
+      showToast(`下一条预解析失败：${entry.reason}。可以重试这一条。`);
+    }
+  }
+
+  // 当前条详情打开后，后台自动预解析下一条；当前条还在解析时不并发。
+  useEffect(() => {
+    if (!detail || singleParsing) return;
+    const session = queueSessionRef.current;
+    const nextUrl = session?.pending[0];
+    if (session && nextUrl) startPrefetch(nextUrl);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detail, queueSession, singleParsing]);
+
   /** 队列逐条流程：1 条直接解析；多条一条一条来——解析第 1 条进详情，
    * 下载完点「处理下一条」再解析下一条。成功出队，失败标记留队可重试/跳过。 */
   function parseQueueItem(url: string) {
+    const cached = prefetchRef.current;
+    if (cached && cached.url === url && cached.status === "done") {
+      applyPrefetched(cached);
+      return;
+    }
+    if (cached && cached.url === url && cached.status === "parsing") {
+      void waitPrefetch(cached);
+      return;
+    }
+    if (cached && cached.url === url && cached.status === "failed") cancelPrefetch(url);
+    if (cached && cached.url !== url) cancelPrefetch();
     startSingleParse(url, {
       onSuccess: () => {
         setQueue((prev) => prev.filter((q) => q.url !== url));
@@ -1110,8 +1235,9 @@ export function App() {
     const session = queueSessionRef.current;
     if (!session) return;
     const next = advanceQueueSession(session);
-    setDetail(null);
     if (!next) {
+      cancelPrefetch();
+      setDetail(null);
       setQueueSession(null);
       setTab("home");
       const left = queueRef.current.length;
@@ -1123,7 +1249,29 @@ export function App() {
       return;
     }
     setQueueSession(next);
+    const cached = prefetchRef.current;
+    if (cached && cached.url === next.currentUrl && cached.status !== "parsing") {
+      // 下一条已预解析好（或已失败）：直接打开/标记，不等、不重解析
+      const wasDone = cached.status === "done";
+      applyPrefetched(cached);
+      if (wasDone) showToast("下一条已解析好，直接打开啦。");
+      return;
+    }
+    setDetail(null);
     parseQueueItem(next.currentUrl);
+  }
+
+  /** 点下一条时预解析还没跑完：显示解析进度等它，跑完直接打开；可中断。 */
+  async function waitPrefetch(entry: PrefetchEntry) {
+    const seq = ++singleJobSeq.current;
+    singleControlRef.current = entry.control;
+    singleJobIdRef.current = entry.jobId;
+    setSingleJob({ url: entry.url, platform: platformOfUrl(entry.url), startedAt: Date.now(), finished: null });
+    const done = await entry.promise;
+    if (singleJobSeq.current !== seq) return;
+    setSingleJob(null);
+    if (queueSessionRef.current?.currentUrl !== entry.url) return;
+    applyPrefetched(done);
   }
 
   /** 当前条解析失败时重试这一条。 */
@@ -1134,6 +1282,7 @@ export function App() {
       prev.map((q) => (q.url === session.currentUrl ? { ...q, failed: undefined } : q)),
     );
     setQueueSession({ ...session, failed: false });
+    if (prefetchRef.current?.url === session.currentUrl) cancelPrefetch(session.currentUrl);
     setDetail(null);
     parseQueueItem(session.currentUrl);
   }
@@ -1251,6 +1400,15 @@ export function App() {
               队列 {queueSession.index}/{queueSession.total}
               {queueSession.pending.length > 0 ? `，还有 ${queueSession.pending.length} 条待处理` : "，这是最后一条"}
               {queueSession.failed && <span className="text-[var(--danger)]"> · 当前条解析失败</span>}
+              {prefetchUi && prefetchUi.url === queueSession.pending[0] && (
+                <span>
+                  {prefetchUi.status === "done"
+                    ? " · 下一条已解析好"
+                    : prefetchUi.status === "parsing"
+                      ? " · 下一条后台解析中"
+                      : " · 下一条预解析失败，可重试"}
+                </span>
+              )}
             </p>
             <div className="mt-3 flex gap-2">
               {queueSession.failed && (
@@ -1274,8 +1432,14 @@ export function App() {
             onParse={() => startParse(input)}
             queue={queue}
             onParseQueue={parseQueue}
-            onRemoveQueue={(url) => setQueue((prev) => prev.filter((q) => q.url !== url))}
-            onClearQueue={() => setQueue([])}
+            onRemoveQueue={(url) => {
+              cancelPrefetch(url);
+              setQueue((prev) => prev.filter((q) => q.url !== url));
+            }}
+            onClearQueue={() => {
+              cancelPrefetch();
+              setQueue([]);
+            }}
             history={historyQuery.data?.items ?? []}
             historyLoading={historyQuery.isPending}
             onOpenHistory={(item) => setDetail(item.result)}
@@ -1378,6 +1542,10 @@ export function App() {
                   total: queueSession.total,
                   remaining: queueSession.pending.length,
                   failed: queueSession.failed,
+                  nextStatus:
+                    prefetchUi && prefetchUi.url === queueSession.pending[0]
+                      ? prefetchUi.status
+                      : null,
                   onNext: advanceQueue,
                   onRetry: retryQueueItem,
                 }
@@ -2903,6 +3071,7 @@ function DetailSheet(props: {
     total: number;
     remaining: number;
     failed: boolean;
+    nextStatus: "parsing" | "done" | "failed" | null;
     onNext: () => void;
     onRetry: () => void;
   } | null;
@@ -3019,7 +3188,13 @@ function DetailSheet(props: {
             <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
               {qb.failed
                 ? "失败的不会卡住整队：可以重试这一条，或跳过先处理后面的，失败条目留在队列里。"
-                : "先把这一条下载弄好，弄完点「处理下一条」，自动解析并打开下一条。"}
+                : qb.nextStatus === "done"
+                  ? "下一条已解析好，点「处理下一条」直接打开，不用等。先把这一条下载弄好。"
+                  : qb.nextStatus === "parsing"
+                    ? "下一条正在后台解析，你先看这一条、把下载弄好，弄完点「处理下一条」。"
+                    : qb.nextStatus === "failed"
+                      ? "下一条预解析失败，不影响这一条；点「处理下一条」过去后可以重试。"
+                      : "先把这一条下载弄好，弄完点「处理下一条」，自动解析并打开下一条。"}
             </p>
             <div className="mt-3 flex gap-2">
               {qb.failed ? (

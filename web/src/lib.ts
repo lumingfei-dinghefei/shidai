@@ -147,6 +147,21 @@ export function advanceQueueSession(session: QueueSession): QueueSession | null 
   };
 }
 
+/** 后台预解析决策：一次只跑一条。
+ * 无缓存可启动；同条已好直接用缓存；同条在跑等它；同条失败清掉重来；
+ * 别条在跑/占位时不并发启动。 */
+export type PrefetchStatus = "parsing" | "done" | "failed";
+export function prefetchAction(
+  existing: { url: string; status: PrefetchStatus } | null,
+  url: string,
+): "start" | "use-cache" | "wait" | "retry" | "blocked" {
+  if (!existing) return "start";
+  if (existing.url !== url) return "blocked";
+  if (existing.status === "done") return "use-cache";
+  if (existing.status === "parsing") return "wait";
+  return "retry";
+}
+
 export function mergeQueue(
   queue: QueueItem[],
   links: string[],
