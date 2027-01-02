@@ -75,6 +75,8 @@ export type HistoryItem = {
 
 export type Settings = {
   wifiOnly: boolean;
+  /** 解析详情看不看评论区（只显示带照片的评论），记住选择。 */
+  showComments: boolean;
   autoUpdate: boolean;
   anonStats: boolean;
   themeColor: string;
@@ -82,6 +84,7 @@ export type Settings = {
 
 const DEFAULT_SETTINGS: Settings = {
   wifiOnly: false,
+  showComments: true,
   autoUpdate: true,
   anonStats: false,
   themeColor: "#1f7ad1",
@@ -370,14 +373,22 @@ export async function fetchCommentImages(result: ParseResult): Promise<CommentIm
     } else {
       return { ...base, error: "这个平台暂时拿不到评论区图片（快手/小红书评论要登录态且接口不给图片）。" };
     }
-    const images = (raw.images ?? []).filter((im) => im && im.url);
+    // 只留带照片的评论（纯文字评论不加载不显示，防卡顿）；去重并封顶 60 张，
+    // 界面再分页显示，避免一次渲染太多图。
+    const seen = new Set<string>();
+    const allImages = (raw.images ?? []).filter((im) => {
+      if (!im || !im.url || seen.has(im.url)) return false;
+      seen.add(im.url);
+      return true;
+    });
+    const images = allImages.slice(0, 60);
     images.forEach((im) => registerHeaders(im.url, raw.headers));
     return {
       platform: raw.platform || result.platform,
       images,
       scanned: raw.scanned ?? 0,
       total: raw.total != null && raw.total >= 0 ? raw.total : null,
-      note: raw.note ?? "",
+      note: [raw.note ?? "", allImages.length > images.length ? `带图评论较多，只显示前 ${images.length} 张。` : ""].filter(Boolean).join(" "),
       error: raw.error ?? "",
       needLogin: !!raw.needLogin,
     };

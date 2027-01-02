@@ -76,10 +76,18 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 3.0";
+const VERSION = "拾袋应用版 3.1";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "3.1",
+    items: [
+      "抖音二维码按真机实测改路线：后台打开抖音精选页（电脑版），自动点右上角「登录」，等页面自己把扫码二维码加载出来再提取显示；接口直连缺签名会被抖音风控拦截（4031），降为 20 秒没出码才启用的备用路",
+      "弹窗二维码定位按「扫码登录」文字锚定附近方形图，加载中的占位图不再误报，轮询等待放宽到 60 秒，诊断日志保留",
+      "评论区专页：详情页点「评论区图片」按钮进入拾袋自己的评论图片页（不是播放页样式），只有带照片的评论大图卡片，点图放大保存、返回回详情；「看评论区」开关在详情和设置里都能选并记住，纯文字评论不加载不显示，最多 60 张分页加载防卡顿",
+    ],
+  },
   {
     version: "3.0",
     items: [
@@ -741,7 +749,7 @@ export function App() {
   const stateQuery = useQuery({ queryKey: ["state"], queryFn: () => api.getState({}) });
   const settings: Settings =
     stateQuery.data?.settings ??
-    { wifiOnly: false, autoUpdate: true, anonStats: false, themeColor: DEFAULT_THEME_COLOR };
+    { wifiOnly: false, showComments: true, autoUpdate: true, anonStats: false, themeColor: DEFAULT_THEME_COLOR };
   const stats = stateQuery.data?.stats ?? { total: 0, today: 0 };
 
   // 主题色：先用本机缓存即时上色，服务端设置到达后同步一次；
@@ -1591,6 +1599,11 @@ export function App() {
           guardedDownload={guardedDownload}
           copyText={copyText}
           wifiOnly={settings.wifiOnly}
+          showComments={settings.showComments !== false}
+          onToggleComments={async (v) => {
+            await api.updateSettings({ ...settingsRef.current, showComments: v, themeColor: themeColorRef.current });
+            invalidate();
+          }}
           setConfirm={setConfirm}
           showToast={showToast}
           queueBar={
@@ -3122,6 +3135,8 @@ function DetailSheet(props: {
   guardedDownload: (url: string, filename: string, label: string) => void;
   copyText: (text: string, label: string) => void;
   wifiOnly: boolean;
+  showComments: boolean;
+  onToggleComments: (v: boolean) => void;
   setConfirm: (c: { title: string; body: string; confirmLabel: string; action: () => void } | null) => void;
   showToast: (msg: string) => void;
   queueBar: {
@@ -3685,6 +3700,8 @@ function DetailSheet(props: {
               result={r}
               guardedDownload={props.guardedDownload}
               wifiOnly={props.wifiOnly}
+              showComments={props.showComments}
+              onToggleComments={props.onToggleComments}
               setConfirm={props.setConfirm}
               showToast={props.showToast}
             />
@@ -3723,29 +3740,37 @@ function DetailSheet(props: {
 }
 
 
-// ---------- 评论区图片 ----------
+// ---------- 评论区图片（专页） ----------
+// 详情页只有一个「评论区图片」按钮，点进去是拾袋自己的干净评论图片页：
+// 不是播放页那种视频+评论列表，只有带照片的评论（大图网格卡片、作者、
+// 少量文字），纯文字评论不加载不显示；点图放大保存，返回回详情。
+// 「看评论区」开关在详情卡片和设置里，记住选择，关掉则不进入不加载。
 function CommentImagesSection(props: {
   result: ParseResult;
   guardedDownload: (url: string, filename: string, label: string) => void;
   wifiOnly: boolean;
+  showComments: boolean;
+  onToggleComments: (v: boolean) => void;
   setConfirm: (c: { title: string; body: string; confirmLabel: string; action: () => void } | null) => void;
   showToast: (msg: string) => void;
 }) {
   const r = props.result;
+  const [pageOpen, setPageOpen] = useState(false);
   const [state, setState] = useState<"idle" | "loading" | "done" | "error">("idle");
   const [data, setData] = useState<CommentImagesResult | null>(null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
-  const [expanded, setExpanded] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(12);
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [dlSteps, setDlSteps] = useState<DownloadStep[]>([]);
   const [dlBusy, setDlBusy] = useState(false);
   const [dyLoggedIn, setDyLoggedIn] = useState(() => douyinLoginState());
   const resetKey = `${r.platform}|${r.commentRef ?? ""}|${r.sourceUrl}`;
   useEffect(() => {
+    setPageOpen(false);
     setState("idle");
     setData(null);
     setSelected(new Set());
-    setExpanded(false);
+    setVisibleCount(12);
     setDlSteps([]);
     setDyLoggedIn(douyinLoginState());
   }, [resetKey]);
@@ -3770,7 +3795,7 @@ function CommentImagesSection(props: {
       return;
     }
     setSelected(new Set(got.images.map((_, i) => i)));
-    setExpanded(false);
+    setVisibleCount(12);
     setState("done");
   }
   async function loginThenLoad() {
@@ -3778,6 +3803,13 @@ function CommentImagesSection(props: {
     setDyLoggedIn(ok);
     if (ok) load();
     else props.showToast("还没登录抖音，登录后才能拿评论区图片。");
+  }
+  function enterPage() {
+    setPageOpen(true);
+    if (state === "idle") {
+      if (r.platform === "抖音" && !dyLoggedIn) loginThenLoad();
+      else load();
+    }
   }
   function downloadSelected() {
     const doIt = async () => {
@@ -3813,60 +3845,185 @@ function CommentImagesSection(props: {
   }
 
   return (
-    <section aria-label="评论区图片" className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
-      <p className="flex items-center gap-2 font-extrabold">
-        <ImageIcon size={18} aria-hidden /> 评论区图片
-        {state === "done" && (
-          <span className="rounded-full bg-[var(--theme)] px-2 py-0.5 text-xs font-extrabold text-[var(--ink)]">
-            {images.length} 张
-          </span>
-        )}
-      </p>
-      <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
-        {r.platform === "抖音"
-          ? dyLoggedIn
-            ? "已登录抖音。点下面扫这条的热门评论（最多约 100 条），把评论里的图片和表情包找出来。"
-            : "抖音评论图片要登录态才给。先在拾袋里登录一次抖音（登录态只存在这台手机，不上传），之后点这里就能扫评论图。"
-          : `扫这条的热门评论（最多约 100 条），把评论里带的图片找出来，不用登录。`}
-      </p>
-
-      {state === "idle" && (
-        <button
-          type="button"
-          onClick={() => (r.platform === "抖音" && !dyLoggedIn ? loginThenLoad() : load())}
-          className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-3.5 font-extrabold text-white"
-        >
-          <ImageIcon size={18} aria-hidden />
-          {r.platform === "抖音" && !dyLoggedIn ? "登录抖音（二维码），再拿评论图片" : "扫评论区图片"}
-        </button>
-      )}
-      {state === "loading" && (
-        <p className="mt-3 rounded-2xl bg-[var(--theme-soft)] px-3 py-3 text-center text-sm font-bold">
-          正在扫评论找图片…{r.platform === "抖音" ? "后台打开作品页读评论，稍等几秒" : "逐页读热门评论"}
-        </p>
-      )}
-      {state === "error" && data && (
-        <div className="mt-3">
-          <p className="rounded-2xl bg-[var(--theme-soft)] px-3 py-3 text-sm leading-relaxed">{data.error}</p>
+    <>
+      <section aria-label="评论区图片" className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
+        <div className="flex items-center gap-2">
+          <p className="flex flex-1 items-center gap-2 font-extrabold">
+            <ImageIcon size={18} aria-hidden /> 评论区图片
+            {props.showComments && state === "done" && (
+              <span className="rounded-full bg-[var(--theme)] px-2 py-0.5 text-xs font-extrabold text-[var(--ink)]">
+                {images.length} 张
+              </span>
+            )}
+          </p>
+          <span className="text-sm font-bold text-[var(--dim)]">看评论区</span>
+          <Toggle label="看评论区" checked={props.showComments} onChange={props.onToggleComments} />
+        </div>
+        {props.showComments ? (
           <button
             type="button"
-            onClick={() => (data.needLogin ? loginThenLoad() : load())}
-            className="mt-2 w-full rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold"
+            onClick={enterPage}
+            className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-3.5 font-extrabold text-white"
           >
-            {data.needLogin ? "打开抖音二维码登录" : "再试一次"}
+            <ImageIcon size={18} aria-hidden />
+            {r.platform === "抖音" && !dyLoggedIn
+              ? "登录抖音（二维码），进评论区"
+              : state === "done"
+                ? `进评论区看带照片的评论（${images.length} 张）`
+                : "进评论区，只看带照片的评论"}
           </button>
-        </div>
-      )}
-      {state === "done" && data && (
-        <div className="mt-3">
-          <p className="text-sm text-[var(--dim)]">
-            扫了 {data.scanned} 条评论{data.total != null && data.total > data.scanned ? `（共 ${data.total} 条，只扫热门）` : ""}
-            {images.length ? `，找到 ${images.length} 张带图` : "，没有带图的"}
+        ) : (
+          <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">
+            已关：解析时不加载评论区。打开开关后点按钮进评论区专页，只显示带照片的评论。
           </p>
-          {data.note && <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{data.note}</p>}
-          {images.length > 0 && (
-            <>
-              <div className="mb-2 mt-3 flex flex-nowrap items-center gap-2">
+        )}
+      </section>
+
+      {pageOpen && props.showComments && (
+        <div className="fixed inset-0 z-[45] flex flex-col bg-[#f7f9fc]" role="dialog" aria-modal="true" aria-label="评论区图片专页">
+          <header className="flex items-center gap-2 border-b-2 border-[var(--ink)] bg-white px-3 py-3 pt-safe">
+            <button
+              type="button"
+              onClick={() => setPageOpen(false)}
+              aria-label="返回详情"
+              className="flex items-center gap-0.5 rounded-full border-2 border-[var(--ink)] bg-white px-3 py-1.5 text-sm font-extrabold"
+            >
+              <ChevronLeft size={17} aria-hidden /> 返回详情
+            </button>
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-extrabold">评论区图片</p>
+              <p className="truncate text-xs text-[var(--dim)]">
+                {r.platform} · 只显示带照片的评论，纯文字不显示
+              </p>
+            </div>
+            {state === "done" && (
+              <span className="shrink-0 rounded-full bg-[var(--theme)] px-2.5 py-1 text-xs font-extrabold text-[var(--ink)]">
+                {images.length} 张
+              </span>
+            )}
+          </header>
+
+          <div className="flex-1 overflow-y-auto px-3 pb-4 pt-3">
+            {state === "loading" && (
+              <p className="rounded-3xl border-2 border-[var(--ink)] bg-white px-4 py-10 text-center text-sm font-bold">
+                正在扫评论找照片…{r.platform === "抖音" ? "后台打开作品页读评论，稍等几秒" : "逐页读热门评论"}
+              </p>
+            )}
+            {state === "error" && data && (
+              <div className="rounded-3xl border-2 border-[var(--ink)] bg-white p-4">
+                <p className="text-sm leading-relaxed">{data.error}</p>
+                <button
+                  type="button"
+                  onClick={() => (data.needLogin ? loginThenLoad() : load())}
+                  className="mt-3 w-full rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white"
+                >
+                  {data.needLogin ? "打开抖音二维码登录" : "再试一次"}
+                </button>
+              </div>
+            )}
+            {state === "done" && data && (
+              <>
+                <p className="px-1 text-sm text-[var(--dim)]">
+                  扫了 {data.scanned} 条评论{data.total != null && data.total > data.scanned ? `（共 ${data.total} 条，只扫热门）` : ""}
+                  {images.length ? `，${images.length} 张带照片` : "，没有带照片的"}
+                </p>
+                {data.note && <p className="mt-1 px-1 text-sm leading-relaxed text-[var(--dim)]">{data.note}</p>}
+                {images.length === 0 && (
+                  <p className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white px-4 py-10 text-center text-sm font-bold">
+                    这条的热门评论里没有带照片的。
+                  </p>
+                )}
+                {images.length > 0 && (
+                  <>
+                    <div className="mt-3 grid grid-cols-2 gap-3">
+                      {images.slice(0, visibleCount).map((im, i) => {
+                        const picked = selected.has(i);
+                        return (
+                          <article key={im.url + i} className="overflow-hidden rounded-3xl border-2 border-[var(--ink)] bg-white">
+                            <div className="relative">
+                              <button
+                                type="button"
+                                aria-label={`查看评论图片第 ${i + 1} 张大图`}
+                                onClick={() => setLightbox(i)}
+                                className="block w-full"
+                              >
+                                <img
+                                  src={im.url}
+                                  alt={`评论图片第 ${i + 1} 张`}
+                                  loading="lazy"
+                                  referrerPolicy="no-referrer"
+                                  className={`aspect-[4/3] w-full object-cover ${picked ? "" : "opacity-45"}`}
+                                  onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
+                                />
+                              </button>
+                              <span className="absolute left-2 top-2 rounded-full bg-black/60 px-2 py-0.5 text-xs font-bold text-white">
+                                {i + 1}
+                              </span>
+                              <button
+                                type="button"
+                                role="checkbox"
+                                aria-checked={picked}
+                                aria-label={`${picked ? "取消选择" : "选择"}评论图片第 ${i + 1} 张`}
+                                onClick={() => toggle(i)}
+                                style={{ width: 30, height: 30, minWidth: 30, minHeight: 30, padding: 0, flex: "none", boxSizing: "border-box", borderRadius: "50%" }}
+                                className={`absolute right-2 top-2 flex items-center justify-center border-2 shadow ${
+                                  picked ? "border-white bg-[#2f7fd0] text-white" : "border-white/90 bg-black/35 text-transparent"
+                                }`}
+                              >
+                                <Check size={16} strokeWidth={3.5} aria-hidden />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`只下载评论图片第 ${i + 1} 张`}
+                                onClick={() =>
+                                  props.guardedDownload(
+                                    im.url,
+                                    mediaFilename({ platform: r.platform, author: im.author || r.author, title: "评论图片", fallback: "评论图片", url: im.url, fallbackExt: "jpg", suffix: `_${i + 1}` }),
+                                    "评论图片",
+                                  )
+                                }
+                                className="absolute bottom-2 right-2 flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-white text-[var(--ink)]"
+                              >
+                                <Download size={17} aria-hidden />
+                              </button>
+                            </div>
+                            <div className="px-3 py-2.5">
+                              <p className="truncate text-sm font-bold">{im.author ? `@${im.author}` : "评论者"}</p>
+                              {im.text && (
+                                <p className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-[var(--dim)]">{im.text}</p>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                    {images.length > 12 && (
+                      <button
+                        type="button"
+                        onClick={() => setVisibleCount((v) => (v >= images.length ? 12 : Math.min(images.length, v + 12)))}
+                        className="mt-3 w-full whitespace-nowrap rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 text-sm font-extrabold text-[var(--ink)]"
+                      >
+                        {visibleCount >= images.length
+                          ? "收起（只显示前 12 张）"
+                          : `加载更多（已显示 ${Math.min(visibleCount, images.length)} / ${images.length} 张）`}
+                      </button>
+                    )}
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={load}
+                  className="mt-3 w-full rounded-full border-2 border-[var(--ink)] bg-white px-4 py-2.5 text-sm font-bold"
+                >
+                  重新扫一次
+                </button>
+              </>
+            )}
+          </div>
+
+          {state === "done" && images.length > 0 && (
+            <footer className="border-t-2 border-[var(--ink)] bg-white px-3 py-3 pb-safe">
+              <div className="flex items-center gap-2">
                 <span className="shrink-0 whitespace-nowrap text-sm font-bold">
                   已选 {selectedList.length} / {images.length} 张
                 </span>
@@ -3875,113 +4032,27 @@ function CommentImagesSection(props: {
                   onClick={() =>
                     setSelected(selectedList.length === images.length ? new Set() : new Set(images.map((_, i) => i)))
                   }
-                  className="shrink-0 whitespace-nowrap rounded-full border-2 border-[var(--ink)] bg-white px-3 py-1 text-sm font-bold"
+                  className="shrink-0 whitespace-nowrap rounded-full border-2 border-[var(--ink)] bg-white px-3 py-1.5 text-sm font-bold"
                 >
                   {selectedList.length === images.length ? "全不选" : "全选"}
                 </button>
-                <span className="ml-auto hidden shrink-0 whitespace-nowrap text-xs text-[var(--dim)] min-[420px]:inline">
-                  点图预览 · 点↓只下这张
-                </span>
-              </div>
-              <div className={`grid gap-2 ${images.length <= 6 ? "grid-cols-2" : "grid-cols-3"}`}>
-                {(expanded ? images : images.slice(0, 6)).map((im, i) => {
-                  const picked = selected.has(i);
-                  return (
-                    <div key={im.url + i}>
-                      <div className="relative">
-                        <button
-                          type="button"
-                          aria-label={`查看评论图片第 ${i + 1} 张大图`}
-                          onClick={() => setLightbox(i)}
-                          className="block w-full"
-                        >
-                          <img
-                            src={im.url}
-                            alt={`评论图片第 ${i + 1} 张`}
-                            referrerPolicy="no-referrer"
-                            className={`${images.length <= 6 ? "aspect-[3/4]" : "aspect-square"} w-full rounded-2xl border-2 object-cover ${
-                              picked ? "border-[var(--ink)]" : "border-[var(--border)] opacity-45"
-                            }`}
-                            onError={(e) => ((e.target as HTMLImageElement).style.display = "none")}
-                          />
-                        </button>
-                        <span className="absolute left-1.5 top-1.5 rounded-full bg-black/60 px-2 py-0.5 text-xs font-bold text-white">
-                          {i + 1}
-                        </span>
-                        <button
-                          type="button"
-                          role="checkbox"
-                          aria-checked={picked}
-                          aria-label={`${picked ? "取消选择" : "选择"}评论图片第 ${i + 1} 张`}
-                          onClick={() => toggle(i)}
-                          style={{ width: 30, height: 30, minWidth: 30, minHeight: 30, padding: 0, flex: "none", boxSizing: "border-box", borderRadius: "50%" }}
-                          className={`absolute right-1.5 top-1.5 flex items-center justify-center border-2 shadow ${
-                            picked ? "border-white bg-[#2f7fd0] text-white" : "border-white/90 bg-black/35 text-transparent"
-                          }`}
-                        >
-                          <Check size={16} strokeWidth={3.5} aria-hidden />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`只下载评论图片第 ${i + 1} 张`}
-                          onClick={() =>
-                            props.guardedDownload(
-                              im.url,
-                              mediaFilename({ platform: r.platform, author: im.author || r.author, title: "评论图片", fallback: "评论图片", url: im.url, fallbackExt: "jpg", suffix: `_${i + 1}` }),
-                              "评论图片",
-                            )
-                          }
-                          className="absolute bottom-1.5 right-1.5 flex h-9 w-9 items-center justify-center rounded-full border-2 border-[var(--ink)] bg-white text-[var(--ink)]"
-                        >
-                          <Download size={17} aria-hidden />
-                        </button>
-                      </div>
-                      <p className="mt-1 truncate text-xs text-[var(--dim)]">
-                        {im.author ? `@${im.author}` : "评论者"}
-                        {im.text ? `：${im.text}` : ""}
-                      </p>
-                    </div>
-                  );
-                })}
-              </div>
-              {images.length > 6 && (
                 <button
                   type="button"
-                  onClick={() => setExpanded((v) => !v)}
-                  aria-expanded={expanded}
-                  className="mt-2 w-full whitespace-nowrap rounded-full border-2 border-[var(--ink)] bg-white px-4 py-2.5 text-sm font-extrabold text-[var(--ink)]"
+                  onClick={downloadSelected}
+                  disabled={dlBusy || selectedList.length === 0}
+                  className="flex flex-1 items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white disabled:opacity-50"
                 >
-                  {expanded ? "收起（只显示前 6 张）" : `展开全部 ${images.length} 张`}
+                  <Download size={18} aria-hidden />
+                  {dlBusy ? "正在下载…" : selectedList.length === 0 ? "先勾选图片" : `下载选中（${selectedList.length} 张）`}
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={downloadSelected}
-                disabled={dlBusy || selectedList.length === 0}
-                className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-3.5 font-extrabold text-white disabled:opacity-50"
-              >
-                <Download size={18} aria-hidden />
-                {dlBusy
-                  ? "正在下载…"
-                  : selectedList.length === 0
-                    ? "先勾选要下载的评论图片"
-                    : selectedList.length === 1
-                      ? "下载这张评论图片"
-                      : `下载评论图片（${selectedList.length} 张）`}
-              </button>
+              </div>
               <DownloadSteps steps={dlSteps} />
-            </>
+            </footer>
           )}
-          <button
-            type="button"
-            onClick={load}
-            className="mt-2 w-full rounded-full border-2 border-[var(--ink)] bg-white px-4 py-2.5 text-sm font-bold"
-          >
-            重新扫一次
-          </button>
         </div>
       )}
-      {lightbox !== null && images.length > 0 && (
+
+      {pageOpen && lightbox !== null && images.length > 0 && (
         <ImageLightbox
           images={images.map((im) => im.url)}
           index={lightbox}
@@ -3996,7 +4067,7 @@ function CommentImagesSection(props: {
           }
         />
       )}
-    </section>
+    </>
   );
 }
 
@@ -4328,6 +4399,12 @@ function SettingsTab(props: {
           title="仅 WiFi 下载"
           desc="开着时用移动网络下载会先问你一句，省流量。"
           right={<Toggle label="仅 WiFi 下载" checked={s.wifiOnly} onChange={(v) => props.onChange({ ...s, wifiOnly: v })} />}
+        />
+        <SettingRow
+          icon={ImageIcon}
+          title="看评论区"
+          desc="解析详情里显示评论区，只显示带照片的评论，纯文字不加载不显示；关掉则完全不加载评论区。选择会记住。"
+          right={<Toggle label="看评论区" checked={s.showComments !== false} onChange={(v) => props.onChange({ ...s, showComments: v })} />}
         />
         <SettingRow
           icon={Bell}
