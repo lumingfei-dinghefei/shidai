@@ -70,7 +70,7 @@ public class QrLogin {
      * 返回 CLICKED|<标签>；都没有返回 WAITING。
      * 点击带冷却与次数上限，避免把已打开的登录弹窗又点关。
      */
-    static final String QR_JS = "(function(){"
+    private static final String QR_HELPERS_JS = ""
             + "function vis(e){var r=e.getBoundingClientRect();var s=getComputedStyle(e);"
             + "return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&+s.opacity!==0;}"
             + "function txt(e){return ((e.innerText||e.textContent||'')+'').replace(/\\s+/g,' ').trim();}"
@@ -115,7 +115,8 @@ public class QrLogin {
             + "cands.sort(function(x,y){return y.score-x.score||x.area-y.area;});"
             + "for(var k=0;k<cands.length&&k<8;k++){var d=extract(cands[k].e);"
             + "if(d)return 'FOUND|'+d;}"
-            + "return '';}"
+            + "return '';}";
+    static final String QR_JS = "(function(){" + QR_HELPERS_JS
             + "var q=findQr();if(q)return q;"
             + "if(anchor())return 'WAITING|popup-qr-loading';"
             + "window.__shidaiQr=window.__shidaiQr||{last:{},count:{}};"
@@ -150,49 +151,40 @@ public class QrLogin {
             + "fire(c.e);return 'CLICKED|'+c.label;}"
             + "return 'WAITING|'+document.readyState;})()";
 
+    /** 静等脚本：只找二维码/弹窗，绝不点击（抖音点过一次登录后用）。 */
+    static final String QR_WAIT_JS = "(function(){" + QR_HELPERS_JS
+            + "var q=findQr();if(q)return q;"
+            + "if(anchor())return 'POPUP|扫码登录';"
+            + "return 'WAITING|no-popup';})()";
 
-    // 页面内直连二维码接口脚本与状态/区域读取脚本（见 injectApiRoute）
-    static final String DOUYIN_API_JS = "(function(){"
-            + "if(window.__shidaiQrApi&&window.__shidaiQrApi.running)return;"
-            + "var S=window.__shidaiQrApi={running:true,state:'loading',data:'',token:'',expire:0,log:[],err:''};"
-            + "function lg(m){S.log.push(m);if(S.log.length>30)S.log.shift();}lg('接口:开始请求 get_qrcode');"
-            + "var P='aid=6383&app_name=douyin_web&device_platform=web&referer=&cookie_enabled=true'"
-            + " +'&screen_width=1600&screen_height=900&browser_language=zh-CN&browser_platform=Win32'"
-            + " +'&browser_name=Mozilla&browser_online=true&timezone_name=Asia%2FShanghai'"
-            + " +'&service=https%3A%2F%2Fwww.douyin.com&is_vcd=1';"
-            + "function getQr(){"
-            + " fetch('/passport/web/get_qrcode/?'+P,{credentials:'include',headers:{'Referer':location.href}})"
-            + " .then(function(r){lg('接口:get_qrcode HTTP '+r.status);return r.json();})"
-            + " .then(function(j){"
-            + "   var d=(j&&j.data)||{};"
-            + "   lg('接口:get_qrcode error_code='+(d.error_code===undefined?'无':d.error_code)+(d.description?(' '+d.description):''));"
-            + "   if(d.qrcode&&d.token){lg('接口:拿到二维码');"
-            + "     S.token=d.token;"
-            + "     S.expire=Date.now()+((d.expire_time||60)*1000);"
-            + "     S.data=(d.qrcode.indexOf('data:')===0)?d.qrcode:('data:image/png;base64,'+d.qrcode);"
-            + "     S.state='found';"
-            + "     poll();"
-            + "   }else{S.state='error';S.data='';S.err='error_code='+(d.error_code||'')+' '+(d.description||'');}"
-            + " })"
-            + " .catch(function(e){S.state='error';S.err='网络异常 '+(e&&e.message||e);lg('接口:get_qrcode 网络异常');});"
-            + "}"
-            + "function poll(){"
-            + " if(!S.running||!S.token)return;"
-            + " fetch('/passport/web/check_qrconnect/?token='+encodeURIComponent(S.token)+'&'+P,{credentials:'include'})"
-            + " .then(function(r){return r.json();})"
-            + " .then(function(j){"
-            + "   var d=(j&&j.data)||{};"
-            + "   var st=d.status||'';"
-            + "   if(st==='confirmed'||d.error_code===0&&st==='confirmed'){S.state='confirmed';location.reload();return;}"
-            + "   if(d.error_code===2046||st==='verify'){S.state='verify';return;}"
-            + "   if(st==='scanned'){S.state='scanned';}"
-            + "   if(st==='expired'||Date.now()>S.expire+15000){S.state='expired';S.data='';setTimeout(getQr,800);return;}"
-            + "   setTimeout(poll,2500);"
-            + " })"
-            + " .catch(function(e){lg('接口:check_qrconnect 网络异常 '+(e&&e.message||e));setTimeout(poll,3000);});"
-            + "}"
-            + "getQr();"
-            + "})()";
+    /**
+     * 抖音点一次脚本：页面打开后只找右上角「登录」点一次；
+     * 弹窗/二维码已在则直接报告，不再点击。原生层保证只在未点过时调用，
+     * 返回 CLICKED 后永不再调用本脚本。
+     */
+    static final String DOUYIN_CLICK_JS = "(function(){" + QR_HELPERS_JS
+            + "var q=findQr();if(q)return q;"
+            + "if(anchor())return 'POPUP|扫码登录';"
+            + "var els=document.querySelectorAll('button,a,[role=\"button\"],div,span,li');"
+            + "var best=null,bs=-999;"
+            + "for(var i=0;i<els.length;i++){var e=els[i];if(!vis(e))continue;"
+            + "var r=e.getBoundingClientRect();"
+            + "if(r.width<20||r.width>300||r.height<16||r.height>120)continue;"
+            + "if(txt(e)!=='登录')continue;"
+            + "var score=0;if(r.top<220)score+=10;if(r.left>innerWidth*0.5)score+=10;"
+            + "score-=Math.min(10,(r.width*r.height)/20000);"
+            + "if(score>bs){bs=score;best=e;}}"
+            + "if(!best)return 'WAITING|no-login-button';"
+            + "try{best.scrollIntoView({block:'center',inline:'center'});}catch(_){}"
+            + "var br=best.getBoundingClientRect(),x=br.left+br.width/2,y=br.top+br.height/2;"
+            + "['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(type){"
+            + "try{best.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,view:window}));}catch(_){}});"
+            + "try{best.click();}catch(_){}"
+            + "return 'CLICKED|登录';})()";
+
+
+    // 微博页面内直连二维码接口脚本与状态/区域读取脚本（见 injectApiRoute）；
+    // 抖音不注入直连脚本（缺页面签名会被风控 4031），只等页面自己出码。
     static final String WEIBO_API_JS = "(function(){"
             + "if(window.__shidaiQrApi&&window.__shidaiQrApi.running)return;"
             + "var S=window.__shidaiQrApi={running:true,state:'loading',data:'',qrid:'',log:[],err:''};function lg(m){S.log.push(m);if(S.log.length>30)S.log.shift();}lg('接口:开始请求 qrcode/image size=300');"
@@ -301,8 +293,6 @@ public class QrLogin {
     private String rejectedQrKey = "";
     private String appName = "";
     private String pageUrl = "";
-    private String backupUrl = null;
-    private int routeStage = 0;
     private Checker checker = null;
     private Done done = null;
     private Runnable fallback = null;
@@ -318,6 +308,11 @@ public class QrLogin {
     private final StringBuilder diagLog = new StringBuilder();
     private String lastDiag = "";
     private boolean mobileUaTried = false;
+    // 抖音简化路线状态：页面打开 → 点一次登录 → 弹窗出现 → 二维码出现
+    private boolean douyinPageOpened = false;
+    private boolean douyinLoginClicked = false;
+    private boolean popupLogged = false;
+    private boolean cropFailLogged = false;
     private int pageFinishCount = 0;
 
     public QrLogin(Activity activity, FrameLayout root) {
@@ -331,27 +326,18 @@ public class QrLogin {
 
     public boolean isOpen() { return container != null; }
 
+    private boolean isDouyin() { return "抖音".equals(appName); }
+
     /**
      * @param appName  抖音 / 微博
-     * @param url      后台隐藏打开的桌面版页面
+     * @param url      后台隐藏打开的桌面版页面（抖音为 jingxuan 精选页）
      * @param fallback 二维码超时未出现时「网页登录」备用入口
      */
     public void open(final String appName, String url, Checker checker, Done done,
                      Runnable fallback) {
-        open(appName, url, null, checker, done, fallback);
-    }
-
-    /**
-     * @param backupUrl 主路线（首页自动点右上角「登录」）14 秒没出码时的备用路
-     *                  （抖音 passport 直达登录页），可为 null
-     */
-    public void open(final String appName, String url, String backupUrl, Checker checker,
-                     Done done, Runnable fallback) {
         if (container != null) return;
         this.appName = appName;
         this.pageUrl = url;
-        this.backupUrl = backupUrl;
-        this.routeStage = 0;
         this.checker = checker;
         this.done = done;
         this.fallback = fallback;
@@ -364,6 +350,10 @@ public class QrLogin {
         this.qrStartMs = System.currentTimeMillis();
         this.lastCropMs = 0;
         this.mobileUaTried = false;
+        this.douyinPageOpened = false;
+        this.douyinLoginClicked = false;
+        this.popupLogged = false;
+        this.cropFailLogged = false;
         this.pageFinishCount = 0;
         this.lastDiag = "";
         diagLog.setLength(0);
@@ -396,14 +386,21 @@ public class QrLogin {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-                logDiag("页面:开始加载 " + hostPath(url));
+                if (!isDouyin()) logDiag("页面:开始加载 " + hostPath(url));
             }
             @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
                 pageFinishCount++;
-                logDiag("页面:加载完成(" + pageFinishCount + ") " + hostPath(url));
-                injectApiRoute(view);
+                if (isDouyin()) {
+                    if (!douyinPageOpened) {
+                        douyinPageOpened = true;
+                        logDiag("页面:已打开 " + hostPath(url) + "，点一次「登录」后静等出码");
+                    }
+                } else {
+                    logDiag("页面:加载完成(" + pageFinishCount + ") " + hostPath(url));
+                    injectApiRoute(view);
+                }
             }
             @Override
             public void onReceivedError(WebView view, android.webkit.WebResourceRequest req,
@@ -533,41 +530,33 @@ public class QrLogin {
         root.addView(container);
         qrDeadline = System.currentTimeMillis() + QR_TIMEOUT_MS;
         logDiag("开始:" + appName + " 桌面UA " + hostPath(url)
-                + (backupUrl != null ? " 后台自动点右上角「登录」，等页面自己加载二维码" : ""));
+                + (isDouyin() ? " 只点一次登录、静等弹窗二维码，不注入直连、不换路" : ""));
         webView.loadUrl(url);
         startQrPolling();
         startLoginPolling();
     }
 
-    // ---------- 后台自动点登录 + 提取二维码 ----------
+    // ---------- 后台点登录 + 提取二维码 ----------
+    // 抖音简化路线：jingxuan 页打开后只点一次「登录」，之后只静等弹窗
+    // 二维码出现（DOM 提取/截图裁剪），不注入直连、不换路、不反复点击。
+    // 微博保持原路线（接口直连 + 页面提取 + 截图裁剪）。
     private void startQrPolling() {
         stopQrPolling();
         qrPoller = new Runnable() {
             @Override public void run() {
                 if (container == null || webView == null) return;
                 long elapsedMs = System.currentTimeMillis() - qrStartMs;
-                if (!qrFound && backupUrl != null && routeStage == 0 && elapsedMs > 25000) {
-                    // 主路线（抖音首页自动点右上角「登录」+ 接口 + 截图裁剪）没出码，
-                    // 换备用路：passport 直达登录页（桌面 UA），接口脚本重新注入。
-                    routeStage = 1;
-                    apiInjected = false;
-                    logDiag("换路:jingxuan页面25秒没出码，改passport直达登录页备用路");
-                    if (webView != null) {
-                        webView.getSettings().setUserAgentString(DESKTOP_UA);
-                        webView.loadUrl(backupUrl);
-                    }
-                } else if (!qrFound && !mobileUaTried
-                        && elapsedMs > (backupUrl != null ? 42000 : 14000)) {
+                if (!isDouyin() && !qrFound && !mobileUaTried && elapsedMs > 14000) {
                     mobileUaTried = true;
                     apiInjected = false;
                     logDiag("换路:桌面UA没出码，改移动UA重新加载");
-                    if (webView != null) {
-                        webView.getSettings().setUserAgentString(MOBILE_UA);
-                        webView.loadUrl(backupUrl != null ? backupUrl : pageUrl);
-                    }
+                    webView.getSettings().setUserAgentString(MOBILE_UA);
+                    webView.loadUrl(pageUrl);
                 }
                 if (!qrFound && System.currentTimeMillis() > qrDeadline) {
-                    logDiag("结果:60秒超时仍没出码（看上面页面状态/接口 error_code）");
+                    logDiag(isDouyin()
+                            ? "结果:60秒超时仍没出码（看上面卡在页面打开/点击/弹窗哪一步）"
+                            : "结果:60秒超时仍没出码（看上面页面状态/接口 error_code）");
                     if (progressBar != null) progressBar.setVisibility(View.GONE);
                     if (statusView != null) {
                         statusView.setText("二维码没能自动出来，点刷新再试，或改用网页登录。");
@@ -575,11 +564,30 @@ public class QrLogin {
                     if (fallbackButton != null) fallbackButton.setVisibility(View.VISIBLE);
                     return;
                 }
-                // 抖音接口直连缺页面签名会被风控（4031），只作备用：
-                // jingxuan 页面自己加载二维码 20 秒还没出，才注入接口脚本。
-                if ("抖音".equals(appName) && !apiInjected && elapsedMs > 20000) {
-                    logDiag("备用:页面20秒没出码，注入接口直连脚本");
-                    injectApiRoute(webView);
+                if (isDouyin()) {
+                    if (douyinPageOpened) {
+                        // 未点过才用点击脚本；点过一次后只静等，绝不再点
+                        webView.evaluateJavascript(
+                                douyinLoginClicked ? QR_WAIT_JS : DOUYIN_CLICK_JS,
+                                new ValueCallback<String>() {
+                                    @Override public void onReceiveValue(String value) {
+                                        handleQrResult(value);
+                                    }
+                                });
+                        // 弹窗出现后才截图裁剪兜底，静等页面自己把码加载出来
+                        long nowMs = System.currentTimeMillis();
+                        if (!qrFound && popupLogged && nowMs - lastCropMs > 2000) {
+                            lastCropMs = nowMs;
+                            webView.evaluateJavascript(QR_RECT_JS,
+                                    new ValueCallback<String>() {
+                                        @Override public void onReceiveValue(String value) {
+                                            handleQrRect(value);
+                                        }
+                                    });
+                        }
+                    }
+                    mainHandler.postDelayed(this, qrFound ? QR_REFRESH_POLL_MS : QR_POLL_MS);
+                    return;
                 }
                 webView.evaluateJavascript(API_STATE_JS, new ValueCallback<String>() {
                     @Override public void onReceiveValue(String value) {
@@ -626,7 +634,22 @@ public class QrLogin {
         } catch (Exception e) {
             return;
         }
+        if (result.startsWith("POPUP|")) {
+            if (isDouyin()) {
+                douyinLoginClicked = true; // 弹窗已在，绝不再点登录
+                if (!popupLogged) {
+                    popupLogged = true;
+                    logDiag("弹窗:扫码登录弹窗已出现，静等二维码加载");
+                }
+            }
+            return;
+        }
         if (result.startsWith("FOUND|")) {
+            if (isDouyin() && !popupLogged) {
+                popupLogged = true;
+                douyinLoginClicked = true;
+                logDiag("弹窗:扫码登录弹窗已出现，静等二维码加载");
+            }
             String data = result.substring("FOUND|".length());
             if (data.length() == 0 || data.equals(qrDataKey)
                     || data.equals(rejectedQrKey)) return;
@@ -643,7 +666,12 @@ public class QrLogin {
                 downloadQr(data);
             }
         } else if (result.startsWith("CLICKED|")) {
-            logDiag("页面:已自动点击「" + result.substring(8) + "」");
+            if (isDouyin()) {
+                douyinLoginClicked = true;
+                logDiag("页面:已点一次「登录」，静等弹窗二维码（不再重复点击）");
+            } else {
+                logDiag("页面:已自动点击「" + result.substring(8) + "」");
+            }
             if (!qrFound && statusView != null) {
                 statusView.setText("正在生成二维码…");
             }
@@ -687,7 +715,7 @@ public class QrLogin {
             qrDataKey = "";
             return;
         }
-        if (!qrFound) logDiag("结果:二维码已显示 " + bmp.getWidth() + "x" + bmp.getHeight());
+        if (!qrFound) logDiag("二维码:已出现并显示 " + bmp.getWidth() + "x" + bmp.getHeight());
         qrBitmap = bmp;
         qrFound = true;
         if (qrImageView != null) {
@@ -720,10 +748,13 @@ public class QrLogin {
         qrDeadline = System.currentTimeMillis() + QR_TIMEOUT_MS;
         apiInjected = false;
         mobileUaTried = false;
-        routeStage = 0;
+        douyinPageOpened = false;
+        douyinLoginClicked = false;
+        popupLogged = false;
+        cropFailLogged = false;
         qrStartMs = System.currentTimeMillis();
         lastCropMs = 0;
-        logDiag("刷新:桌面UA重新加载" + (backupUrl != null ? "jingxuan页" : ""));
+        logDiag("刷新:桌面UA重新加载" + (isDouyin() ? "jingxuan页，打开后点一次登录静等出码" : ""));
         if (webView != null) {
             webView.getSettings().setUserAgentString(DESKTOP_UA);
             webView.loadUrl(pageUrl);
@@ -738,21 +769,16 @@ public class QrLogin {
     }
 
 
-    // ---------- 备用路：页面内直连二维码接口 ----------
-    // 抖音主路线是 jingxuan 页面自己加载弹窗二维码后 DOM 提取/截图裁剪；
-    // 接口直连缺页面签名会被风控 4031，只在页面 20 秒没出码后作备用注入。
-    // 微博接口可用，仍立即注入。
-    // 在隐藏网页同源上下文里 fetch 官方二维码接口：抖音 passport/web/get_qrcode
-    // 返回 base64 二维码图 + token，再轮询 check_qrconnect；微博
+    // ---------- 微博：页面内直连二维码接口 ----------
+    // 抖音不走这里：接口直连缺页面签名会被风控 4031，用户要求只点一次
+    // 登录静等页面自己出码。微博接口可用，页面加载完成即注入：
     // sso/v2/qrcode/image 返回图片地址 + qrid，再轮询 qrcode/check，成功后
     // 请求 alt 跨域地址把登录 Cookie 落进本机 WebView。状态写到
     // window.__shidaiQrApi，原生层轮询读取，用户全程不见网页。
     private void injectApiRoute(WebView view) {
-        if (apiInjected || container == null) return;
-        if ("抖音".equals(appName) && routeStage == 0
-                && System.currentTimeMillis() - qrStartMs <= 20000) return;
+        if (apiInjected || container == null || isDouyin()) return;
         apiInjected = true;
-        view.evaluateJavascript("抖音".equals(appName) ? DOUYIN_API_JS : WEIBO_API_JS, null);
+        view.evaluateJavascript(WEIBO_API_JS, null);
     }
 
     private void handleApiState(String value) {
@@ -791,7 +817,17 @@ public class QrLogin {
         } catch (Exception e) {
             return;
         }
-        if (!result.startsWith("RECT|")) { logDiag("截图:没定位到弹窗二维码区域"); return; }
+        if (!result.startsWith("RECT|")) {
+            if (isDouyin()) {
+                if (!cropFailLogged) {
+                    cropFailLogged = true;
+                    logDiag("截图:弹窗二维码区域还没定位到，继续静等页面加载");
+                }
+            } else {
+                logDiag("截图:没定位到弹窗二维码区域");
+            }
+            return;
+        }
         logDiag("截图:定位到二维码区域，裁剪中");
         String[] parts = result.split("\\|");
         if (parts.length < 7) return;

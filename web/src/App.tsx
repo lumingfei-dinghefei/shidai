@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 3.1";
+const VERSION = "拾袋应用版 3.2";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "3.2",
+    items: [
+      "抖音二维码简化：只打开抖音精选页（电脑版），页面打开后只点一次右上角「登录」，然后静等弹窗二维码自己加载出来再提取显示；不再反复点击、不再注入接口直连（会被风控 4031）、不再中途换路，等待放宽到 60 秒",
+      "诊断日志只记关键节点：页面打开、已点登录、弹窗出现、二维码出现，出不来时截图日志就能看出卡在哪一步",
+    ],
+  },
   {
     version: "3.1",
     items: [
