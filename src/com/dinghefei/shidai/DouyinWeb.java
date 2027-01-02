@@ -1,6 +1,8 @@
 package com.dinghefei.shidai;
 
 import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Handler;
@@ -36,8 +38,11 @@ import java.util.Set;
 
 /**
  * 抖音评论区图片（用户自愿登录方案）：
- * - 登录：应用内 WebView 打开 douyin.com，用户自己登录；登录态只存在本机
- *   WebView 的 Cookie 存储里，不上传、不回传给 JS 层（JS 只拿到「是否已登录」）。
+ * - 登录（3.4 保存登录态版，照网盘应用做法）：应用内 WebView 打开 douyin.com，
+ *   用户在网页里扫码或验证码登录后点顶部「保存」，Cookie 登录态保存到手机
+ *   本地（SharedPreferences 私有存储 + WebView Cookie 存储），之后评论区图片
+ *   带登录态；App 重启时自动恢复。Cookie 值不上传、不回传给 JS 层
+ *   （JS 只拿到「是否已登录」），退出登录一并清除。
  * - 取评论图：用户主动点时，后台隐藏 WebView 打开作品页，让页面自己的 JS
  *   签名请求评论接口，拦截 /aweme/v1/web/comment/list 响应提取
  *   image_list / sticker。一次只扫一条作品、约 100 条评论，超时即停。
@@ -94,6 +99,42 @@ public class DouyinWeb {
         this.bridge = bridge;
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
+        restoreSavedCookies();
+    }
+
+    // ---------- 保存登录态（只存手机本地，Cookie 值永不离开原生层） ----------
+    private SharedPreferences loginPrefs() {
+        return activity.getSharedPreferences("douyin_login", Context.MODE_PRIVATE);
+    }
+
+    /** 点「保存」时把当前抖音 Cookie 登录态存到手机本地。未登录返回 false。 */
+    public boolean saveLoginState() {
+        CookieManager.getInstance().flush();
+        if (!isLoggedIn()) return false;
+        String cookie = CookieManager.getInstance().getCookie("https://www.douyin.com/");
+        if (cookie == null || cookie.length() == 0) return false;
+        loginPrefs().edit()
+                .putString("cookie", cookie)
+                .putLong("savedAt", System.currentTimeMillis())
+                .apply();
+        return true;
+    }
+
+    /** App 启动时把保存的登录态恢复进 WebView Cookie 存储。 */
+    private void restoreSavedCookies() {
+        try {
+            if (isLoggedIn()) return;
+            String saved = loginPrefs().getString("cookie", "");
+            if (saved == null || saved.length() == 0) return;
+            CookieManager cm = CookieManager.getInstance();
+            for (String pair : saved.split(";")) {
+                String kv = pair.trim();
+                if (kv.length() == 0 || kv.indexOf('=') < 0) continue;
+                cm.setCookie("https://www.douyin.com/",
+                        kv + "; Domain=.douyin.com; Path=/");
+            }
+            cm.flush();
+        } catch (Exception ignored) { }
     }
 
     private int dp(int v) {
@@ -156,14 +197,6 @@ public class DouyinWeb {
         bar.setPadding(dp(14), dp(10), dp(10), dp(10));
         bar.setBackgroundColor(Color.rgb(244, 248, 253));
 
-        TextView title = new TextView(activity);
-        title.setText("抖音登录 · 登录态只存在这台手机");
-        title.setTextSize(15);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(Color.rgb(22, 35, 60));
-        bar.addView(title, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
         Button close = new Button(activity);
         close.setText("关闭");
         close.setOnClickListener(new View.OnClickListener() {
@@ -171,14 +204,40 @@ public class DouyinWeb {
         });
         bar.addView(close);
 
-        Button done = new Button(activity);
-        done.setText("登录好了");
-        done.setTypeface(Typeface.DEFAULT_BOLD);
-        done.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { closeLogin(true); }
+        TextView title = new TextView(activity);
+        title.setText("抖音登录");
+        title.setTextSize(16);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        title.setTextColor(Color.rgb(22, 35, 60));
+        bar.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        // 照网盘应用做法：网页里登录好，点「保存」把登录态存到手机本地
+        Button save = new Button(activity);
+        save.setText("保存");
+        save.setTypeface(Typeface.DEFAULT_BOLD);
+        save.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (saveLoginState()) {
+                    closeLogin(true);
+                } else {
+                    Toast.makeText(activity,
+                            "还没检测到登录：在网页里扫码或验证码登录好，再点「保存」",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
         });
-        bar.addView(done);
+        bar.addView(save);
         loginContainer.addView(bar);
+
+        TextView hint = new TextView(activity);
+        hint.setText("在网页里扫码或验证码登录，登录好点右上角「保存」，登录态只存在这台手机，之后评论区图片带登录态。");
+        hint.setTextSize(13);
+        hint.setTextColor(Color.rgb(70, 90, 120));
+        hint.setPadding(dp(14), dp(6), dp(14), dp(8));
+        hint.setBackgroundColor(Color.rgb(244, 248, 253));
+        loginContainer.addView(hint);
 
         loginWebView = makeWebView();
         loginWebView.setLayoutParams(new LinearLayout.LayoutParams(
@@ -223,7 +282,7 @@ public class DouyinWeb {
         }
         if (checkDone) {
             Toast.makeText(activity,
-                    loggedIn ? "抖音登录成功，可以拿评论区图片了" : "还没检测到登录，登录后再点「登录好了」",
+                    loggedIn ? "抖音登录态已保存到这台手机，可以拿评论区图片了" : "还没检测到登录，登录后再点「保存」",
                     Toast.LENGTH_SHORT).show();
         }
         bridge.evalJs("window.__onDouyinLogin&&window.__onDouyinLogin(" + loggedIn + ")");
@@ -242,6 +301,7 @@ public class DouyinWeb {
                 },
                 new QrLogin.Done() {
                     @Override public void onDone(boolean loggedIn) {
+                        if (loggedIn) saveLoginState();
                         bridge.evalJs("window.__onDouyinLogin&&window.__onDouyinLogin("
                                 + loggedIn + ")");
                     }
@@ -264,6 +324,7 @@ public class DouyinWeb {
     // ---------- 退出登录：清抖音 Cookie 与站点存储 ----------
     public void logout() {
         try {
+            loginPrefs().edit().clear().apply();
             CookieManager cm = CookieManager.getInstance();
             String[] domains = {".douyin.com", "www.douyin.com", "douyin.com",
                     ".iesdouyin.com", "www.iesdouyin.com"};

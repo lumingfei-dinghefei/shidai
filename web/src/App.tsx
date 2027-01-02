@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 3.3";
+const VERSION = "拾袋应用版 3.4";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "3.4",
+    items: [
+      "抖音保存登录态版：照网盘应用的做法，抖音网页登录页顶部是「关闭 / 保存」，在网页里扫码或验证码登录后点「保存」，Cookie 登录态保存到手机本地，之后评论区图片带登录态，App 重启自动恢复；二维码卡片保留，扫码成功也会自动保存",
+      "平台登录页显示抖音已登录/未登录状态，退出登录会一并清除本地保存的登录态",
+    ],
+  },
   {
     version: "3.3",
     items: [
@@ -4196,13 +4203,13 @@ function PlatformLoginPage(props: {
       </p>
       {card(
         "抖音",
-        "评论图片要登录态才给。在拾袋里登录一次抖音，之后详情页点「评论区图片」就能扫。",
+        "评论图片要登录态才给。点「网页登录」在网页里扫码或验证码登录，登录好点右上角「保存」把登录态存到手机本地，之后详情页点「评论区图片」就能扫；二维码登录也可以。",
         dyLoggedIn,
         async () => {
           const ok = await douyinOpenLogin();
           setDyLoggedIn(ok);
           setConfirmLogout("");
-          props.showToast(ok ? "抖音登录成功。" : "还没登录抖音。");
+          props.showToast(ok ? "抖音登录态已保存。" : "还没登录抖音。");
         },
         async () => {
           const ok = await douyinOpenQrLogin();
