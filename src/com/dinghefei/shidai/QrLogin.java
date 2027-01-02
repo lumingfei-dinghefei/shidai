@@ -371,8 +371,14 @@ public class QrLogin {
         s.setDatabaseEnabled(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setUserAgentString(DESKTOP_UA);
+        // 桌面视口：宽视口 + 概览缩放，配合下方 meta width=1280 注入，
+        // 保证登录弹窗完整在一屏内（扫码二维码不被挤出屏幕），
+        // 截图裁剪坐标按 innerWidth 换算，视口变宽自动适配。
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
+        s.setSupportZoom(true);
+        s.setBuiltInZoomControls(true);
+        s.setDisplayZoomControls(false);
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
         // 不设 alpha=0：透明 WebView 可能被节流渲染、截图裁剪拿不到画面；
@@ -386,11 +392,13 @@ public class QrLogin {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                if (isDouyin()) DouyinWeb.applyDesktopViewport(view);
                 if (!isDouyin()) logDiag("页面:开始加载 " + hostPath(url));
             }
             @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
+                if (isDouyin()) DouyinWeb.applyDesktopViewport(view);
                 pageFinishCount++;
                 if (isDouyin()) {
                     if (!douyinPageOpened) {

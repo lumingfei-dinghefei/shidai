@@ -47,6 +47,19 @@ public class DouyinWeb {
     private static final String DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.6099.230 Safari/537.36";
+    // 桌面视口：只换桌面 UA 不够，WebView 默认按手机窄视口排版，
+    // 登录弹窗（扫码+验证码并排）会横向溢出、二维码被挤出左屏。
+    // 强制 meta viewport 宽 1280 + 概览缩放，弹窗完整适配一屏。
+    static final String DESKTOP_VIEWPORT_JS =
+            "(function(){var m=document.querySelector('meta[name=\"viewport\"]');" +
+            "if(!m){m=document.createElement('meta');m.name='viewport';" +
+            "(document.head||document.documentElement).appendChild(m);}" +
+            "m.setAttribute('content','width=1280');return window.innerWidth;})()";
+
+    static void applyDesktopViewport(WebView view) {
+        view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null);
+    }
+
     private static final int MAX_SCANNED = 100;
     private static final long FETCH_TIMEOUT_MS = 30000;
     private static final long QUIET_FINISH_MS = 7000;
@@ -96,6 +109,13 @@ public class DouyinWeb {
         s.setMediaPlaybackRequiresUserGesture(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setUserAgentString(DESKTOP_UA);
+        // 桌面视口适配：宽视口 + 概览模式把 1280 宽页面缩进一屏，
+        // 登录弹窗的扫码二维码与验证码并排完整显示；允许双指缩放细看。
+        s.setUseWideViewPort(true);
+        s.setLoadWithOverviewMode(true);
+        s.setSupportZoom(true);
+        s.setBuiltInZoomControls(true);
+        s.setDisplayZoomControls(false);
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
         return wv;
     }
@@ -165,8 +185,15 @@ public class DouyinWeb {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         loginWebView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url,
+                                      android.graphics.Bitmap favicon) {
+                applyDesktopViewport(view);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
+                applyDesktopViewport(view);
                 // 没登录时帮点一下页面上的「登录」按钮，省得用户找
                 if (!isLoggedIn()) {
                     view.evaluateJavascript(
@@ -179,7 +206,8 @@ public class DouyinWeb {
         });
         loginContainer.addView(loginWebView);
         root.addView(loginContainer);
-        loginWebView.loadUrl("https://www.douyin.com/");
+        // 与二维码路线一致开精选页（用户浏览器电脑模式实测出码的页面）
+        loginWebView.loadUrl("https://www.douyin.com/jingxuan");
     }
 
     private void closeLogin(boolean checkDone) {
@@ -304,6 +332,7 @@ public class DouyinWeb {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                applyDesktopViewport(view);
                 scrollComments(view);
             }
         });

@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 3.2";
+const VERSION = "拾袋应用版 3.3";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "3.3",
+    items: [
+      "抖音网页登录缩放修复：此前只换了电脑版标识、视口还是手机窄屏，登录弹窗横向溢出，扫码二维码被挤出左屏、只看得到验证码和密码登录；现在抖音页面强制 1280 桌面视口并整页适配一屏，弹窗里扫码二维码与验证码并排完整显示，网页登录页可双指缩放",
+      "二维码卡片的后台页面同样用桌面视口，保证弹窗完整、截图裁剪对得准；网页登录改开抖音精选页（与二维码路线一致）",
+    ],
+  },
   {
     version: "3.2",
     items: [
