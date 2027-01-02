@@ -76,10 +76,16 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 2.7";
+const VERSION = "拾袋应用版 2.8";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "2.8",
+    items: [
+      "二维码登录再修复：后台直接调抖音/微博官方二维码接口取码显示在卡片上（过期自动换新、扫码状态实时提示），不行再自动截取登录弹窗二维码区域兜底，全程不用进网页、不用自己点登录",
+    ],
+  },
   {
     version: "2.7",
     items: [

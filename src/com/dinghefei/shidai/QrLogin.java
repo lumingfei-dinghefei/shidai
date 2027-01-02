@@ -135,6 +135,125 @@ public class QrLogin {
             + "fire(c.e);return 'CLICKED|'+c.label;}"
             + "return 'WAITING|'+document.readyState;})()";
 
+
+    // 页面内直连二维码接口脚本与状态/区域读取脚本（见 injectApiRoute）
+    static final String DOUYIN_API_JS = "(function(){"
+            + "if(window.__shidaiQrApi&&window.__shidaiQrApi.running)return;"
+            + "var S=window.__shidaiQrApi={running:true,state:'loading',data:'',token:'',expire:0};"
+            + "var P='aid=6383&app_name=douyin_web&device_platform=web&referer=&cookie_enabled=true'"
+            + " +'&screen_width=1600&screen_height=900&browser_language=zh-CN&browser_platform=Win32'"
+            + " +'&browser_name=Mozilla&browser_online=true&timezone_name=Asia%2FShanghai'"
+            + " +'&service=https%3A%2F%2Fwww.douyin.com&is_vcd=1';"
+            + "function getQr(){"
+            + " fetch('/passport/web/get_qrcode/?'+P,{credentials:'include'})"
+            + " .then(function(r){return r.json();})"
+            + " .then(function(j){"
+            + "   var d=(j&&j.data)||{};"
+            + "   if(d.qrcode&&d.token){"
+            + "     S.token=d.token;"
+            + "     S.expire=Date.now()+((d.expire_time||60)*1000);"
+            + "     S.data=(d.qrcode.indexOf('data:')===0)?d.qrcode:('data:image/png;base64,'+d.qrcode);"
+            + "     S.state='found';"
+            + "     poll();"
+            + "   }else{S.state='error';S.data='';}"
+            + " })"
+            + " .catch(function(){S.state='error';});"
+            + "}"
+            + "function poll(){"
+            + " if(!S.running||!S.token)return;"
+            + " fetch('/passport/web/check_qrconnect/?token='+encodeURIComponent(S.token)+'&'+P,{credentials:'include'})"
+            + " .then(function(r){return r.json();})"
+            + " .then(function(j){"
+            + "   var d=(j&&j.data)||{};"
+            + "   var st=d.status||'';"
+            + "   if(st==='confirmed'||d.error_code===0&&st==='confirmed'){S.state='confirmed';location.reload();return;}"
+            + "   if(d.error_code===2046||st==='verify'){S.state='verify';return;}"
+            + "   if(st==='scanned'){S.state='scanned';}"
+            + "   if(st==='expired'||Date.now()>S.expire+15000){S.state='expired';S.data='';setTimeout(getQr,800);return;}"
+            + "   setTimeout(poll,2500);"
+            + " })"
+            + " .catch(function(){setTimeout(poll,3000);});"
+            + "}"
+            + "getQr();"
+            + "})()";
+    static final String WEIBO_API_JS = "(function(){"
+            + "if(window.__shidaiQrApi&&window.__shidaiQrApi.running)return;"
+            + "var S=window.__shidaiQrApi={running:true,state:'loading',data:'',qrid:''};"
+            + "function csrf(){var m=document.cookie.match(/X-CSRF-TOKEN=([^;]+)/);return m?decodeURIComponent(m[1]):'';}"
+            + "function getQr(){"
+            + " fetch('/sso/v2/qrcode/image?entry=miniblog&size=360',"
+            + "   {credentials:'include',headers:{'X-Csrf-Token':csrf()}})"
+            + " .then(function(r){return r.json();})"
+            + " .then(function(j){"
+            + "   var d=(j&&j.data)||{};"
+            + "   if(d.image&&d.qrid){S.qrid=d.qrid;S.data=d.image;S.state='found';poll();}"
+            + "   else{S.state='error';}"
+            + " })"
+            + " .catch(function(){S.state='error';});"
+            + "}"
+            + "function poll(){"
+            + " if(!S.running||!S.qrid)return;"
+            + " fetch('/sso/v2/qrcode/check?entry=miniblog&qrid='+encodeURIComponent(S.qrid)+'&_t='+Date.now(),"
+            + "   {credentials:'include',headers:{'X-Csrf-Token':csrf()}})"
+            + " .then(function(r){return r.json();})"
+            + " .then(function(j){"
+            + "   var d=(j&&j.data)||{};"
+            + "   if(d.alt){"
+            + "     S.state='confirmed';"
+            + "     fetch(d.alt,{credentials:'include',mode:'no-cors'}).catch(function(){});"
+            + "     setTimeout(function(){location.href='https://weibo.com/';},600);"
+            + "     return;"
+            + "   }"
+            + "   var rc=String(j&&j.retcode||'');"
+            + "   if(rc==='50114002'||rc==='50114003'){S.state='scanned';}"
+            + "   if(rc==='50114004'||/过期|失效/.test((j&&j.msg)||'')){"
+            + "     S.state='expired';S.data='';setTimeout(getQr,800);return;"
+            + "   }"
+            + "   setTimeout(poll,2500);"
+            + " })"
+            + " .catch(function(){setTimeout(poll,3000);});"
+            + "}"
+            + "getQr();"
+            + "})()";
+    static final String API_STATE_JS = "(function(){var S=window.__shidaiQrApi;if(!S)return 'NONE';"
+            + "if(S.state==='found'&&S.data)return 'FOUND|'+S.data;"
+            + "if(S.state==='scanned')return 'STATUS|scanned';"
+            + "if(S.state==='verify')return 'STATUS|verify';"
+            + "if(S.state==='expired')return 'STATUS|expired';"
+            + "return 'STATE|'+S.state;})()";
+    static final String QR_RECT_JS = "(function(){"
+            + "function vis(e){var r=e.getBoundingClientRect();var s=getComputedStyle(e);"
+            + "return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';}"
+            + "function txt(e){return ((e.innerText||e.textContent||'')+'').replace(/\\s+/g,' ').trim();}"
+            + "function scan(doc,ox,oy){"
+            + " var els=doc.querySelectorAll('img,canvas,div');"
+            + " var best=null,bs=0;"
+            + " for(var j=0;j<els.length;j++){var e=els[j];if(!vis(e))continue;"
+            + "  var r=e.getBoundingClientRect();"
+            + "  if(r.width<90||r.width>520||r.height<90||r.height>520)continue;"
+            + "  if(Math.abs(r.width-r.height)>r.width*0.15)continue;"
+            + "  var a='',p=e;"
+            + "  for(var i=0;i<5&&p;i++){a+=txt(p).slice(0,200)+' ';p=p.parentElement;}"
+            + "  var score=0;"
+            + "  if(/二维码|扫码登录|扫一扫|打开抖音扫|打开微博扫/.test(a))score+=6;"
+            + "  if(e.tagName==='IMG'||e.tagName==='CANVAS')score+=2;"
+            + "  if(r.width>=140&&r.width<=360)score+=1;"
+            + "  if(score>bs){bs=score;best={x:r.left+ox,y:r.top+oy,w:r.width,h:r.height};}}"
+            + " return bs>=6?best:null;"
+            + "}"
+            + "var b=scan(document,0,0);"
+            + "if(!b){"
+            + " var fr=document.querySelectorAll('iframe');"
+            + " for(var k=0;k<fr.length&&!b;k++){"
+            + "  try{var d=fr[k].contentDocument;if(!d)continue;"
+            + "   var fr2=fr[k].getBoundingClientRect();"
+            + "   b=scan(d,fr2.left,fr2.top);}catch(_){}"
+            + " }"
+            + "}"
+            + "if(!b)return 'NONE';"
+            + "return 'RECT|'+b.x+'|'+b.y+'|'+b.w+'|'+b.h+'|'+innerWidth+'|'+innerHeight;"
+            + "})()";
+
     private final Activity activity;
     private final FrameLayout root;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -156,6 +275,9 @@ public class QrLogin {
     private boolean wasLoggedIn = false;
     private boolean qrFound = false;
     private long qrDeadline = 0;
+    private boolean apiInjected = false;
+    private long qrStartMs = 0;
+    private long lastCropMs = 0;
     private Runnable loginPoller = null;
     private Runnable qrPoller = null;
 
@@ -187,6 +309,9 @@ public class QrLogin {
         this.qrFound = false;
         this.qrBitmap = null;
         this.qrDataKey = "";
+        this.apiInjected = false;
+        this.qrStartMs = System.currentTimeMillis();
+        this.lastCropMs = 0;
 
         container = new FrameLayout(activity);
         container.setBackgroundColor(Color.WHITE);
@@ -205,7 +330,9 @@ public class QrLogin {
         s.setUseWideViewPort(true);
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
-        webView.setAlpha(0f);
+        // 不设 alpha=0：透明 WebView 可能被节流渲染、截图裁剪拿不到画面；
+        // 它被上方不透明原生卡片完全盖住，用户依然看不到网页。
+        webView.setBackgroundColor(Color.WHITE);
         webView.setClickable(false);
         webView.setFocusable(false);
         webView.setFocusableInTouchMode(false);
@@ -215,6 +342,7 @@ public class QrLogin {
             @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
+                injectApiRoute(view);
             }
         });
         container.addView(webView);
@@ -334,11 +462,26 @@ public class QrLogin {
                     if (fallbackButton != null) fallbackButton.setVisibility(View.VISIBLE);
                     return;
                 }
+                webView.evaluateJavascript(API_STATE_JS, new ValueCallback<String>() {
+                    @Override public void onReceiveValue(String value) {
+                        handleApiState(value);
+                    }
+                });
                 webView.evaluateJavascript(QR_JS, new ValueCallback<String>() {
                     @Override public void onReceiveValue(String value) {
                         handleQrResult(value);
                     }
                 });
+                // 截图裁剪兜底：接口与 DOM 提取 6 秒还没拿到，就截弹窗二维码区域
+                long nowMs = System.currentTimeMillis();
+                if (!qrFound && nowMs - qrStartMs > 6000 && nowMs - lastCropMs > 3000) {
+                    lastCropMs = nowMs;
+                    webView.evaluateJavascript(QR_RECT_JS, new ValueCallback<String>() {
+                        @Override public void onReceiveValue(String value) {
+                            handleQrRect(value);
+                        }
+                    });
+                }
                 mainHandler.postDelayed(this, qrFound ? QR_REFRESH_POLL_MS : QR_POLL_MS);
             }
         };
@@ -443,6 +586,9 @@ public class QrLogin {
         if (fallbackButton != null) fallbackButton.setVisibility(View.GONE);
         if (statusView != null) statusView.setText("正在生成二维码…");
         qrDeadline = System.currentTimeMillis() + QR_TIMEOUT_MS;
+        apiInjected = false;
+        qrStartMs = System.currentTimeMillis();
+        lastCropMs = 0;
         if (webView != null) webView.reload();
         startQrPolling();
     }
@@ -451,6 +597,101 @@ public class QrLogin {
         Runnable fb = fallback;
         finish(false);
         if (fb != null) fb.run();
+    }
+
+
+    // ---------- 路线一：页面内直连二维码接口（优先） ----------
+    // 在隐藏网页同源上下文里 fetch 官方二维码接口：抖音 passport/web/get_qrcode
+    // 返回 base64 二维码图 + token，再轮询 check_qrconnect；微博
+    // sso/v2/qrcode/image 返回图片地址 + qrid，再轮询 qrcode/check，成功后
+    // 请求 alt 跨域地址把登录 Cookie 落进本机 WebView。状态写到
+    // window.__shidaiQrApi，原生层轮询读取，用户全程不见网页。
+    private void injectApiRoute(WebView view) {
+        if (apiInjected || container == null) return;
+        apiInjected = true;
+        view.evaluateJavascript("抖音".equals(appName) ? DOUYIN_API_JS : WEIBO_API_JS, null);
+    }
+
+    private void handleApiState(String value) {
+        if (container == null || value == null) return;
+        String result;
+        try {
+            Object parsed = new JSONTokener(value).nextValue();
+            result = parsed == null ? "" : String.valueOf(parsed);
+        } catch (Exception e) {
+            return;
+        }
+        if (result.startsWith("FOUND|")) {
+            handleQrResult("\"" + result.replace("\\", "\\\\").replace("\"", "\\\"") + "\"");
+        } else if (result.startsWith("STATUS|scanned")) {
+            if (statusView != null) statusView.setText("已扫码，在" + appName + "里确认登录。");
+        } else if (result.startsWith("STATUS|verify")) {
+            if (statusView != null) {
+                statusView.setText(appName + "要求身份验证，点刷新重扫，或改用网页登录完成验证。");
+            }
+            if (fallbackButton != null) fallbackButton.setVisibility(View.VISIBLE);
+        } else if (result.startsWith("STATUS|expired")) {
+            if (statusView != null) statusView.setText("二维码过期了，正在换一张新的…");
+            qrFound = false;
+            qrDataKey = "";
+            if (saveButton != null) saveButton.setEnabled(false);
+        }
+    }
+
+    // ---------- 路线三：截图裁剪弹窗二维码区域（兜底） ----------
+    private void handleQrRect(String value) {
+        if (container == null || webView == null || qrFound || value == null) return;
+        String result;
+        try {
+            Object parsed = new JSONTokener(value).nextValue();
+            result = parsed == null ? "" : String.valueOf(parsed);
+        } catch (Exception e) {
+            return;
+        }
+        if (!result.startsWith("RECT|")) return;
+        String[] parts = result.split("\\|");
+        if (parts.length < 7) return;
+        try {
+            double x = Double.parseDouble(parts[1]);
+            double y = Double.parseDouble(parts[2]);
+            double w = Double.parseDouble(parts[3]);
+            double h = Double.parseDouble(parts[4]);
+            double innerW = Double.parseDouble(parts[5]);
+            if (innerW <= 0 || webView.getWidth() <= 0 || webView.getHeight() <= 0) return;
+            double scale = webView.getWidth() / innerW;
+            Bitmap full = Bitmap.createBitmap(webView.getWidth(), webView.getHeight(),
+                    Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(full);
+            webView.draw(canvas);
+            int pad = (int) (w * scale * 0.06);
+            int cx = Math.max(0, (int) (x * scale) - pad);
+            int cy = Math.max(0, (int) (y * scale) - pad);
+            int cw = Math.min(full.getWidth() - cx, (int) (w * scale) + pad * 2);
+            int ch = Math.min(full.getHeight() - cy, (int) (h * scale) + pad * 2);
+            if (cw < 80 || ch < 80) { full.recycle(); return; }
+            Bitmap crop = Bitmap.createBitmap(full, cx, cy, cw, ch);
+            full.recycle();
+            if (!looksLikeQr(crop)) { crop.recycle(); return; }
+            qrDataKey = "crop:" + System.currentTimeMillis();
+            showQr(crop);
+        } catch (Exception ignored) { }
+    }
+
+    /** 粗验裁剪图不像空白/纯色：采样像素明暗两类都要够多。 */
+    static boolean looksLikeQr(Bitmap bmp) {
+        int dark = 0, light = 0, total = 0;
+        int stepX = Math.max(1, bmp.getWidth() / 40);
+        int stepY = Math.max(1, bmp.getHeight() / 40);
+        for (int yy = 0; yy < bmp.getHeight(); yy += stepY) {
+            for (int xx = 0; xx < bmp.getWidth(); xx += stepX) {
+                int c = bmp.getPixel(xx, yy);
+                int lum = (Color.red(c) * 3 + Color.green(c) * 6 + Color.blue(c)) / 10;
+                if (lum < 90) dark++;
+                else if (lum > 180) light++;
+                total++;
+            }
+        }
+        return total > 0 && dark > total * 0.08 && light > total * 0.25;
     }
 
     // ---------- 登录状态检测 ----------
