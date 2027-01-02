@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 3.9";
+const VERSION = "拾袋应用版 4.0";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "4.0",
+    items: [
+      "抖音二维码登录后状态确认：二维码已能提取，但扫码登录后卡片还停在二维码界面、不知道登没登上（可能抖音检测到风险、要求扫人脸）。现在扫码后自动轮询登录状态，卡片新增「我已登录，检查一下」按钮，点一下查登录态 Cookie 和页面头像/登录按钮，已登录就保存登录态并关闭",
+      "检测到人脸验证/风险验证/安全验证等文案时，卡片和弹窗明确提醒去抖音 App 或网页登录完成人脸/安全验证，扫码后网页弹风险验证弹窗时自动切到可视页面、自动点「人脸认证」选项（能点就点），提示本人完成人脸，验证完返回卡片点「我已登录」；已扫码待确认也会提示在抖音里确认",
+    ],
+  },
   {
     version: "3.9",
     items: [

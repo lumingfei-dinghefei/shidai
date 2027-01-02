@@ -308,6 +308,69 @@ public class QrLogin {
             + "return 'RECT|'+b.x+'|'+b.y+'|'+b.w+'|'+b.h+'|'+innerWidth+'|'+innerHeight;"
             + "})()";
 
+    /** 登录后状态探测：人脸/风险验证、已扫码待确认、页面已登录，只报告不点击。 */
+    static final String LOGIN_STATE_JS = "(function(){"
+            + "function vis(e){var r=e.getBoundingClientRect();var st=getComputedStyle(e);"
+            + "return r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden';}"
+            + "function txt(e){return ((e.innerText||e.textContent||'')+'').replace(/\\s+/g,' ').trim();}"
+            + "function scan(doc){var out={verify:'',scanned:'',logged:0,loginBtn:0,dialog:0,avatar:0};"
+            + "var els=doc.querySelectorAll('button,a,[role=\"button\"],div,span,p,li');"
+            + "for(var i=0;i<els.length;i++){var e=els[i];if(!vis(e))continue;"
+            + "var r=e.getBoundingClientRect(),t=txt(e);if(!t||t.length>120)continue;"
+            + "var vm=t.match(/人脸验证|刷脸验证|实名认证|身份验证|安全验证|风险验证|账号存在风险|存在风险|请完成验证|完成验证后|验证身份|滑块验证|拼图验证/);"
+            + "if(vm&&!out.verify)out.verify=vm[0];"
+            + "var sm=t.match(/已扫码|扫码成功|扫描成功|请在手机上确认|在抖音上确认|确认登录/);"
+            + "if(sm&&!out.scanned)out.scanned=sm[0];"
+            + "if(t==='退出登录'||t==='个人主页'||t==='我的主页')out.logged=1;"
+            + "if(t==='登录'&&r.top<320&&r.width>=20&&r.width<=300)out.loginBtn=1;"
+            + "if(t==='扫码登录'||t==='验证码登录'||t==='密码登录')out.dialog=1;}"
+            + "var imgs=doc.querySelectorAll('img');"
+            + "for(var j=0;j<imgs.length;j++){var im=imgs[j];if(!vis(im))continue;"
+            + "var ir=im.getBoundingClientRect();var m=((im.className||'')+' '+(im.alt||''));"
+            + "if(ir.top<160&&ir.width>=24&&ir.width<=80&&Math.abs(ir.width-ir.height)<=8"
+            + "&&/avatar|头像|user/i.test(m))out.avatar=1;}"
+            + "return out;}"
+            + "var o=scan(document);"
+            + "var fr=document.querySelectorAll('iframe');"
+            + "for(var k=0;k<fr.length;k++){try{var d=fr[k].contentDocument;if(!d)continue;"
+            + "var x=scan(d);if(x.verify&&!o.verify)o.verify=x.verify;"
+            + "if(x.scanned&&!o.scanned)o.scanned=x.scanned;"
+            + "o.logged=o.logged||x.logged;o.avatar=o.avatar||x.avatar;}catch(_){}}"
+            + "if(o.verify)return 'STATE|verify|'+o.verify;"
+            + "if(o.logged||(!o.loginBtn&&!o.dialog&&o.avatar))return 'STATE|logged|页面头像/退出登录';"
+            + "if(o.scanned)return 'STATE|scanned|'+o.scanned;"
+            + "return 'STATE|waiting|登录按钮'+(o.loginBtn?'有':'无')+'弹窗'+(o.dialog?'有':'无');"
+            + "})()";
+
+    /** 风险验证弹窗里自动点「人脸认证」选项（之后人脸由用户本人完成）。 */
+    static final String FACE_CLICK_JS = "(function(){"
+            + "function vis(e){var r=e.getBoundingClientRect();var st=getComputedStyle(e);"
+            + "return r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden';}"
+            + "function txt(e){return ((e.innerText||e.textContent||'')+'').replace(/\\s+/g,' ').trim();}"
+            + "function scan(doc){var els=doc.querySelectorAll('button,a,[role=\"button\"],div,span,li,label');"
+            + "var best=null,bs=-999;"
+            + "for(var i=0;i<els.length;i++){var e=els[i];if(!vis(e))continue;"
+            + "var r=e.getBoundingClientRect(),t=txt(e);"
+            + "if(!t||t.length>40)continue;"
+            + "if(!/人脸认证|人脸识别|刷脸认证|刷脸验证|人脸验证/.test(t))continue;"
+            + "var score=100-t.length;"
+            + "if(e.tagName==='BUTTON'||e.tagName==='A')score+=20;"
+            + "if(r.width>=60&&r.width<=520&&r.height>=28&&r.height<=160)score+=10;"
+            + "if(score>bs){bs=score;best={e:e,t:t};}}"
+            + "return best;}"
+            + "var b=scan(document);"
+            + "if(!b){var fr=document.querySelectorAll('iframe');"
+            + "for(var k=0;k<fr.length&&!b;k++){try{var d=fr[k].contentDocument;"
+            + "if(d)b=scan(d);}catch(_){}}}"
+            + "if(!b)return 'NONE';"
+            + "try{b.e.scrollIntoView({block:'center',inline:'center'});}catch(_){}"
+            + "var r=b.e.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;"
+            + "['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(type){"
+            + "try{b.e.dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,view:window}));}catch(_){}});"
+            + "try{b.e.click();}catch(_){}"
+            + "return 'CLICKED|'+b.t;"
+            + "})()";
+
     private final Activity activity;
     private final FrameLayout root;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -324,6 +387,7 @@ public class QrLogin {
     private ProgressBar progressBar = null;
     private Button saveButton = null;
     private Button fallbackButton = null;
+    private Button loggedButton = null;
     private Bitmap qrBitmap = null;
     private String qrDataKey = "";
     private String rejectedQrKey = "";
@@ -355,6 +419,10 @@ public class QrLogin {
     private boolean cropFailLogged = false;
     // 地区检测：弹窗只有验证码/密码且区号非 +86 = VPN 海外 IP，抖音不给扫码码
     private String overseasAreaCode = "";
+    // 登录后确认：扫码后自动轮询 + 「我已登录」手动检查，人脸/风险验证明确提醒
+    private String lastLoginState = "";
+    private String verifyWarnedKey = "";
+    private boolean pageLoggedConfirmed = false;
     private int pageFinishCount = 0;
 
     public QrLogin(Activity activity, FrameLayout root) {
@@ -404,6 +472,9 @@ public class QrLogin {
         this.lastDiag = "";
         this.visualMode = false;
         this.lastPageState = "";
+        this.lastLoginState = "";
+        this.verifyWarnedKey = "";
+        this.pageLoggedConfirmed = false;
         diagLog.setLength(0);
 
         container = new FrameLayout(activity);
@@ -538,7 +609,7 @@ public class QrLogin {
         panel.addView(qrBox);
 
         TextView hint = new TextView(activity);
-        hint.setText("保存二维码后，去" + appName + "扫一扫从相册选图确认。");
+        hint.setText("保存二维码后，去" + appName + "扫一扫从相册选图确认；扫完切回拾袋会自动确认，没反应就点「我已登录」。");
         hint.setTextSize(13);
         hint.setTextColor(Color.rgb(60, 78, 105));
         hint.setGravity(Gravity.CENTER);
@@ -572,6 +643,17 @@ public class QrLogin {
         actions.addView(visual, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(actions);
+        loggedButton = new Button(activity);
+        loggedButton.setText("我已登录，检查一下");
+        loggedButton.setTypeface(Typeface.DEFAULT_BOLD);
+        loggedButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { checkLoginNow(true); }
+        });
+        LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lbp.setMargins(dp(12), 0, dp(12), dp(4));
+        loggedButton.setLayoutParams(lbp);
+        panel.addView(loggedButton);
         TextView visualHint = new TextView(activity);
         visualHint.setText("二维码出不来？点「可视诊断」亲眼看后台页面停在哪一步，也可自己点登录。");
         visualHint.setTextSize(12);
@@ -903,6 +985,9 @@ public class QrLogin {
         popupLogged = false;
         cropFailLogged = false;
         overseasAreaCode = "";
+        lastLoginState = "";
+        verifyWarnedKey = "";
+        pageLoggedConfirmed = false;
         qrStartMs = System.currentTimeMillis();
         lastCropMs = 0;
         logDiag("刷新:桌面UA重新加载" + (isDouyin() ? "jingxuan页，页面稳了再点登录、没弹窗补点" : ""));
@@ -1165,13 +1250,153 @@ public class QrLogin {
                 CookieManager.getInstance().flush();
                 boolean now = checker != null && checker.isLoggedIn();
                 if (now && !wasLoggedIn) {
+                    logDiag("登录确认:检测到登录态 Cookie，保存并关闭");
                     finish(true);
                     return;
+                }
+                // 扫码后自动轮询页面状态：人脸/风险验证、已扫码待确认、页面已登录
+                if (qrFound && webView != null) {
+                    webView.evaluateJavascript(LOGIN_STATE_JS,
+                            new ValueCallback<String>() {
+                                @Override public void onReceiveValue(String value) {
+                                    handleLoginState(value, false);
+                                }
+                            });
                 }
                 mainHandler.postDelayed(this, 2000);
             }
         };
         mainHandler.postDelayed(loginPoller, 2000);
+    }
+
+    /** 「我已登录」：查 Cookie 登录态 + 页面状态（头像/登录按钮/验证文案）。 */
+    private void checkLoginNow(final boolean manual) {
+        if (container == null) return;
+        CookieManager.getInstance().flush();
+        if (checker != null && checker.isLoggedIn()) {
+            logDiag("登录确认:手动检查检测到登录态 Cookie，保存并关闭");
+            finish(true);
+            return;
+        }
+        if (manual && statusView != null) statusView.setText("正在检查登录状态…");
+        if (webView == null) return;
+        webView.evaluateJavascript(LOGIN_STATE_JS, new ValueCallback<String>() {
+            @Override public void onReceiveValue(String value) {
+                handleLoginState(value, manual);
+            }
+        });
+    }
+
+    private void handleLoginState(String value, boolean manual) {
+        if (container == null || value == null) return;
+        String result;
+        try {
+            Object parsed = new JSONTokener(value).nextValue();
+            result = parsed == null ? "" : String.valueOf(parsed);
+        } catch (Exception e) { return; }
+        if (!result.startsWith("STATE|")) return;
+        CookieManager.getInstance().flush();
+        if (checker != null && checker.isLoggedIn() && !wasLoggedIn) {
+            logDiag("登录确认:检测到登录态 Cookie，保存并关闭");
+            finish(true);
+            return;
+        }
+        String[] f = result.split("\\|", -1);
+        if (f.length < 2) return;
+        String kind = f[1];
+        String detail = f.length > 2 ? f[2] : "";
+        if ("verify".equals(kind)) {
+            String msg = appName + "要求" + detail + "：请去" + appName
+                    + " App 按提示完成人脸/安全验证，或点下方网页登录完成验证；"
+                    + "验证完切回拾袋点「我已登录」。";
+            if (!detail.equals(verifyWarnedKey)) {
+                verifyWarnedKey = detail;
+                logDiag("登录确认:检测到验证要求「" + detail + "」，已提醒完成人脸/安全验证");
+                Toast.makeText(activity, msg, Toast.LENGTH_LONG).show();
+            } else if (manual) {
+                Toast.makeText(activity, msg, Toast.LENGTH_LONG).show();
+            }
+            if (statusView != null) statusView.setText(msg);
+            if (fallbackButton != null) {
+                fallbackButton.setText("去网页登录完成验证");
+                fallbackButton.setVisibility(View.VISIBLE);
+            }
+            // 扫码后网页弹风险验证弹窗：自动切到可视页面让他操作，
+            // 自动点「人脸认证」选项（能点就点），之后人脸由他本人完成。
+            if (!visualMode) {
+                setVisualMode(true);
+                logDiag("登录确认:已自动切到可视页面，请在页面里选人脸认证并本人完成人脸");
+            }
+            if (webView != null) {
+                webView.evaluateJavascript(FACE_CLICK_JS, new ValueCallback<String>() {
+                    @Override public void onReceiveValue(String value) {
+                        String r;
+                        try {
+                            Object parsed = new JSONTokener(value).nextValue();
+                            r = parsed == null ? "" : String.valueOf(parsed);
+                        } catch (Exception e) { return; }
+                        if (r.startsWith("CLICKED|")) {
+                            logDiag("登录确认:已自动点「" + r.substring(8)
+                                    + "」，请本人对着手机完成人脸验证");
+                            Toast.makeText(activity,
+                                    "已选人脸认证，请本人完成人脸验证，完成后点返回卡片再点「我已登录」",
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            logDiag("登录确认:没找到可自动点的人脸选项，请在页面里自己选人脸认证");
+                            Toast.makeText(activity,
+                                    "请在页面里选「人脸认证」，本人完成人脸验证",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+            lastLoginState = result;
+            return;
+        }
+        if ("logged".equals(kind)) {
+            // 页面已是登录态（头像在/登录按钮消失）但 Cookie 检测还没跟上：
+            // 刷新页面让登录态落稳，轮询/手动再查；仍查不到也按已登录关闭，
+            // 登录态在 WebView Cookie 存储里，评论抓取同存储可用。
+            if (!pageLoggedConfirmed) {
+                pageLoggedConfirmed = true;
+                logDiag("登录确认:页面已是登录态（" + detail + "），刷新页面确认 Cookie");
+                if (statusView != null) statusView.setText("页面已登录，正在确认登录态…");
+                if (webView != null) webView.reload();
+                mainHandler.postDelayed(new Runnable() {
+                    @Override public void run() { checkLoginNow(false); }
+                }, 3000);
+            } else {
+                logDiag("登录确认:页面已登录，保存登录态并关闭");
+                finish(true);
+            }
+            lastLoginState = result;
+            return;
+        }
+        if ("scanned".equals(kind)) {
+            if (!result.equals(lastLoginState)) {
+                logDiag("登录确认:已扫码（" + detail + "），等在" + appName + "里确认/验证");
+            }
+            if (statusView != null) {
+                statusView.setText("已扫码，请在" + appName
+                        + "里确认登录；若弹出人脸/安全验证，先完成验证，再切回拾袋。");
+            }
+            lastLoginState = result;
+            return;
+        }
+        // waiting
+        if (manual) {
+            String msg = "还没检测到登录（" + detail + "）。若已扫码，看看"
+                    + appName + "里有没有人脸/安全验证要完成，完成后切回再点「我已登录」；"
+                    + "二维码可能已过期，可点刷新重扫。";
+            logDiag("登录确认:手动检查未登录 " + detail);
+            if (statusView != null) statusView.setText(msg);
+            Toast.makeText(activity, "还没检测到登录，看卡片提示", Toast.LENGTH_LONG).show();
+            if (fallbackButton != null) {
+                fallbackButton.setText("改用网页登录");
+                fallbackButton.setVisibility(View.VISIBLE);
+            }
+        }
+        lastLoginState = result;
     }
 
     private void stopLoginPolling() {
@@ -1255,6 +1480,7 @@ public class QrLogin {
         progressBar = null;
         saveButton = null;
         fallbackButton = null;
+        loggedButton = null;
         diagView = null;
         panel = null;
         visualBar = null;
@@ -1263,7 +1489,7 @@ public class QrLogin {
         qrBitmap = null;
         if (checkDone) {
             Toast.makeText(activity,
-                    loggedIn ? appName + "登录成功" : "还没检测到登录，扫码确认后再回来看看",
+                    (loggedIn || pageLoggedConfirmed) ? appName + "登录成功，登录态已保存" : "还没检测到登录，扫码确认后再回来看看",
                     Toast.LENGTH_SHORT).show();
         }
         Done d = done;
@@ -1298,6 +1524,7 @@ public class QrLogin {
         progressBar = null;
         saveButton = null;
         fallbackButton = null;
+        loggedButton = null;
         diagView = null;
         panel = null;
         visualBar = null;
