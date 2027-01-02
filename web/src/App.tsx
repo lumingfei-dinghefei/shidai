@@ -39,9 +39,11 @@ import {
   fmtBytes,
   fmtCount,
   mediaFilename,
+  mergeQueue,
   onCellular,
   platformOfUrl,
   type DownloadStep,
+  type QueueItem,
 } from "./lib";
 
 type ParseResult = ApiResponse<typeof api, "parseOne">["result"];
@@ -67,7 +69,7 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 1.7";
+const VERSION = "拾袋应用版 1.8";
 
 // ---------- 解析超时自动取消 + 手动中断 ----------
 // 单条/批量每条最多等 75 秒；到点自动取消，不再一直试。
@@ -553,6 +555,26 @@ export function App() {
   const [inputError, setInputError] = useState("");
   const [clipLinks, setClipLinks] = useState<string[]>([]);
   const [clipDismissed, setClipDismissed] = useState("");
+  // 待解析收集队列：回前台自动收集剪贴板新链接，攒够一起解析，持久保存
+  const [queue, setQueue] = useState<QueueItem[]>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem("shidai-queue-v1") ?? "[]") as QueueItem[];
+      return Array.isArray(raw) ? raw.filter((q) => q && q.url && q.key) : [];
+    } catch {
+      return [];
+    }
+  });
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+  const lastClipRef = useRef<string>(localStorage.getItem("shidai-last-clip") ?? "");
+  const historyKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    try {
+      localStorage.setItem("shidai-queue-v1", JSON.stringify(queue));
+    } catch {
+      /* ignore */
+    }
+  }, [queue]);
   const [detail, setDetail] = useState<ParseResult | null>(null);
   const [batch, setBatch] = useState<BatchItem[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -660,7 +682,7 @@ export function App() {
   /** 单条解析：进度条从点击起跑，完成/失败先收尾到 100% 再打开结果；
    * 超过 75 秒自动取消，浮层「中断解析」可随时停下，不再一直试。 */
   const startSingleParse = useCallback(
-    (url: string) => {
+    (url: string, onSuccess?: () => void) => {
       // 上一条还在跑就先停掉它，别让两条结果串台
       if (singleControlRef.current && !singleControlRef.current.cancelled) {
         notifyServerCancel([singleJobIdRef.current]);
@@ -680,6 +702,7 @@ export function App() {
           const elapsedMs = Date.now() - startedAt;
           recordParseDuration(data.result.platform, elapsedMs);
           setSessionCount((c) => c + 1);
+          if (data.result.ok) onSuccess?.();
           invalidate();
           if (singleJobSeq.current !== seq) return;
           setSingleJob({
@@ -730,16 +753,34 @@ export function App() {
     [invalidate, showToast],
   );
 
-  // Clipboard peek: browsers may refuse without a tap; failures stay silent.
+  // 回前台检测剪贴板：新链接自动进待解析队列（安卓只能读当前一条，
+  // 读不到输入法历史，所以靠多次回前台收集）；同内容不重复处理。
   const peekClipboard = useCallback(async () => {
     try {
       const text = hasAndroid ? clipboardText() : await navigator.clipboard.readText();
       const links = dedupeLinks(extractLinks(text));
       setClipLinks(links);
+      const key = links.join("\n");
+      if (!links.length || key === lastClipRef.current) return;
+      lastClipRef.current = key;
+      try {
+        localStorage.setItem("shidai-last-clip", key);
+      } catch {
+        /* ignore */
+      }
+      const merged = mergeQueue(queueRef.current, links, historyKeysRef.current);
+      if (merged.added.length) {
+        setQueue(merged.queue);
+        showToast(
+          merged.queue.length > 1
+            ? `已收集 ${merged.added.length} 条，队列共 ${merged.queue.length} 条，攒够点「一起解析」。`
+            : "已收集 1 条到待解析队列，再复制下一条回来继续收集，或直接一起解析。",
+        );
+      }
     } catch {
       /* no permission yet */
     }
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
     peekClipboard();
@@ -764,8 +805,13 @@ export function App() {
   const clipNewLinks = dedupeLinks(clipLinks).filter(
     (u) => !historyItems.some((h) => historyDedupeKey(h) === linkDedupeKey(u) || h.url === u),
   );
+  historyKeysRef.current = new Set(historyItems.map((h) => historyDedupeKey(h)));
+  // 新链接已自动进队列，横幅只提示已解析过的，避免重复提示
   const showClipBanner =
-    clipLinks.length > 0 && clipKey !== clipDismissed && extractLinks(input).join("\n") !== clipKey;
+    clipLinks.length > 0 &&
+    clipNewLinks.length === 0 &&
+    clipKey !== clipDismissed &&
+    extractLinks(input).join("\n") !== clipKey;
   // 详情页新链接提示：复制了新链接回应用，停在详情页也能一键去解析；
   // 已解析过的（clipNewLinks 已过滤历史）与当前作品相同的都不弹，忽略后同内容不再弹。
   const detailKey = detail ? historyDedupeKey({ url: detail.sourceUrl, result: detail }) : "";
@@ -795,7 +841,7 @@ export function App() {
   }, [showToast]);
 
   const runBatchParse = useCallback(
-    async (items: BatchItem[]) => {
+    async (items: BatchItem[], onItemDone?: (url: string) => void) => {
       // 上一批还在跑就先停掉，避免两批结果串台
       if (batchControlRef.current && !batchControlRef.current.cancelled) {
         notifyServerCancel([...batchJobIdsRef.current.values()]);
@@ -844,6 +890,7 @@ export function App() {
             const elapsedMs = Date.now() - startedAt;
             recordParseDuration(data.result.platform, elapsedMs);
             setSessionCount((c) => c + 1);
+            if (data.result.ok) onItemDone?.(item.url);
             patchBatch((prev) =>
               prev.map((b) =>
                 b.url === item.url
@@ -932,6 +979,32 @@ export function App() {
     setBatch(items);
     setTab("batch");
     runBatchParse(items);
+  }
+
+  /** 一起解析队列：1 条走单条、多条走批量；解析成功的自动出队，失败的留着重试。 */
+  function parseQueue() {
+    const urls = queueRef.current.map((q) => q.url);
+    if (!urls.length) return;
+    const removeDone = (url: string) =>
+      setQueue((prev) => prev.filter((q) => q.url !== url));
+    setInputError("");
+    if (urls.length === 1) {
+      startSingleParse(urls[0]!, () => removeDone(urls[0]!));
+      return;
+    }
+    const items: BatchItem[] = urls.map((url) => ({
+      url,
+      platform: platformOfUrl(url),
+      selected: true,
+      status: "pending",
+      result: null,
+      startedAt: null,
+      elapsedMs: null,
+      cancelKind: null,
+    }));
+    setBatch(items);
+    setTab("batch");
+    runBatchParse(items, removeDone);
   }
 
   // 应用版：分享直达（抖音等 App 分享 -> 拾袋）+ 安卓返回键
@@ -1062,6 +1135,10 @@ export function App() {
               startParse(clipNewLinks.join("\n"));
             }}
             onDismissClip={() => setClipDismissed(clipKey)}
+            queue={queue}
+            onParseQueue={parseQueue}
+            onRemoveQueue={(url) => setQueue((prev) => prev.filter((q) => q.url !== url))}
+            onClearQueue={() => setQueue([])}
             history={historyQuery.data?.items ?? []}
             historyLoading={historyQuery.isPending}
             onOpenHistory={(item) => setDetail(item.result)}
@@ -1164,7 +1241,7 @@ export function App() {
         <div className="fixed inset-x-0 top-0 z-50 px-4 pt-safe" role="alertdialog" aria-label="检测到新链接">
           <div className="mx-auto mt-3 flex w-full max-w-2xl items-center gap-3 rounded-3xl border-2 border-[var(--ink)] bg-[var(--theme-soft)] p-4 shadow-[5px_5px_0_var(--theme)]">
             <p className="min-w-0 flex-1 text-sm font-bold">
-              检测到新链接{detailNewLinks.length > 1 ? `（${detailNewLinks.length} 条）` : `（${platformOfUrl(detailNewLinks[0] ?? "")}）`}，是否现在解析？
+              检测到新链接{detailNewLinks.length > 1 ? `（${detailNewLinks.length} 条）` : `（${platformOfUrl(detailNewLinks[0] ?? "")}）`}，已加入待解析队列（共 {queue.length} 条），是否现在一起解析？
             </p>
             <button
               type="button"
@@ -1172,8 +1249,7 @@ export function App() {
                 setClipDismissed(clipKey);
                 setDetail(null);
                 setTab("home");
-                setInput(detailNewLinks.join("\n"));
-                startParse(detailNewLinks.join("\n"));
+                parseQueue();
               }}
               className="shrink-0 whitespace-nowrap rounded-2xl bg-[var(--ink)] px-5 py-3 font-bold text-white"
             >
@@ -1366,6 +1442,10 @@ function HomeTab(props: {
   onViewClipKnown: () => void;
   onParseClip: () => void;
   onDismissClip: () => void;
+  queue: QueueItem[];
+  onParseQueue: () => void;
+  onRemoveQueue: (url: string) => void;
+  onClearQueue: () => void;
   history: HistoryItem[];
   historyLoading: boolean;
   onOpenHistory: (item: HistoryItem) => void;
@@ -1526,6 +1606,51 @@ function HomeTab(props: {
           )}
           <button type="button" aria-label="忽略剪贴板链接" onClick={props.onDismissClip} className="shrink-0 p-1 text-[var(--dim)]">
             <X size={18} aria-hidden />
+          </button>
+        </section>
+      )}
+
+      {props.queue.length > 0 && (
+        <section aria-label="待解析队列" className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4 shadow-[5px_5px_0_var(--theme)]">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-lg font-extrabold">
+              待解析队列
+              <span className="ml-2 rounded-full bg-[var(--theme)] px-2 py-0.5 align-middle text-xs font-extrabold text-[var(--ink)]">
+                {props.queue.length} 条
+              </span>
+            </h2>
+            <button type="button" onClick={props.onClearQueue} className="shrink-0 text-sm font-bold text-[var(--dim)]">
+              清空
+            </button>
+          </div>
+          <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+            复制一条回拾袋就自动收集一条，再复制下一条回来继续收集，攒够一起解析。系统只能读当前复制的这条、读不到输入法剪贴板历史，所以用收集的方式攒多条。
+          </p>
+          <ul className="mt-2.5 flex flex-col gap-1.5">
+            {props.queue.map((q) => (
+              <li key={q.key} className="flex min-w-0 items-center gap-2 rounded-full bg-[var(--theme-soft)] py-1 pl-1 pr-1.5 text-xs">
+                <span className="shrink-0 rounded-full bg-[var(--theme)] px-2 py-0.5 font-extrabold text-[var(--ink)]">
+                  {platformOfUrl(q.url)}
+                </span>
+                <span className="min-w-0 flex-1 truncate font-semibold text-[var(--ink)]">{q.url}</span>
+                <button
+                  type="button"
+                  aria-label={`从队列移除：${q.url}`}
+                  onClick={() => props.onRemoveQueue(q.url)}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white text-[var(--dim)]"
+                >
+                  <X size={13} aria-hidden />
+                </button>
+              </li>
+            ))}
+          </ul>
+          <button
+            type="button"
+            onClick={props.onParseQueue}
+            disabled={props.parsing}
+            className="mt-3 w-full rounded-full bg-[var(--ink)] px-6 py-3.5 text-base font-extrabold text-white shadow-[4px_4px_0_var(--theme)] disabled:opacity-35 disabled:shadow-none"
+          >
+            一起解析 {props.queue.length} 条
           </button>
         </section>
       )}

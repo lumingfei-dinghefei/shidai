@@ -102,6 +102,39 @@ export function dedupeLinks(links: string[]): string[] {
   return out;
 }
 
+/* ---------- 待解析收集队列 ----------
+ * 安卓只能读当前剪贴板一条、读不到输入法剪贴板历史（无公开 API），
+ * 所以每次回前台把新链接自动收集进队列，攒够一起批量解析。 */
+export interface QueueItem {
+  url: string;
+  key: string;
+  addedAt: number;
+}
+
+export function mergeQueue(
+  queue: QueueItem[],
+  links: string[],
+  historyKeys: Set<string>,
+  now = Date.now(),
+): { queue: QueueItem[]; added: string[]; known: string[]; duplicate: string[] } {
+  const next = [...queue];
+  const inQueue = new Set(next.map((q) => q.key));
+  const added: string[] = [];
+  const known: string[] = [];
+  const duplicate: string[] = [];
+  for (const url of dedupeLinks(links)) {
+    const key = linkDedupeKey(url);
+    if (historyKeys.has(key)) known.push(url);
+    else if (inQueue.has(key)) duplicate.push(url);
+    else {
+      next.push({ url, key, addedAt: now });
+      inQueue.add(key);
+      added.push(url);
+    }
+  }
+  return { queue: next, added, known, duplicate };
+}
+
 const PLATFORM_HOSTS: Array<[RegExp, string]> = [
   [/(^|\.)douyin\.com$|(^|\.)iesdouyin\.com$/, "抖音"],
   [/(^|\.)kuaishou\.com$|(^|\.)gifshow\.com$/, "快手"],
