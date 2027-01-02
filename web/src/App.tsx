@@ -74,10 +74,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 1.9";
+const VERSION = "拾袋应用版 2.0";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "2.0",
+    items: [
+      "已解析过的链接不再提示：剪贴板里是解析过的链接时主页和详情页都静默忽略，不再弹横幅",
+      "新链接自动入队与待解析提醒照常",
+    ],
+  },
   {
     version: "1.9",
     items: [
@@ -889,19 +896,12 @@ export function App() {
   const clipKey = clipLinks.join("\n");
   // 剪贴板去重：已在历史里的同一作品不再提示「解析它」
   const historyItems = historyQuery.data?.items ?? [];
-  const clipKnownItem = clipLinks
-    .map((u) => historyItems.find((h) => historyDedupeKey(h) === linkDedupeKey(u) || h.url === u))
-    .find(Boolean) ?? null;
   const clipNewLinks = dedupeLinks(clipLinks).filter(
     (u) => !historyItems.some((h) => historyDedupeKey(h) === linkDedupeKey(u) || h.url === u),
   );
   historyKeysRef.current = new Set(historyItems.map((h) => historyDedupeKey(h)));
-  // 新链接已自动进队列，横幅只提示已解析过的，避免重复提示
-  const showClipBanner =
-    clipLinks.length > 0 &&
-    clipNewLinks.length === 0 &&
-    clipKey !== clipDismissed &&
-    extractLinks(input).join("\n") !== clipKey;
+  // 已解析过的链接静默忽略：主页不显示任何横幅；
+  // 新链接已自动进待解析队列，靠队列卡与待解析提醒呈现。
   // 详情页新链接提示：复制了新链接回应用，停在详情页也能一键去解析；
   // 已解析过的（clipNewLinks 已过滤历史）与当前作品相同的都不弹，忽略后同内容不再弹。
   const detailKey = detail ? historyDedupeKey({ url: detail.sourceUrl, result: detail }) : "";
@@ -1272,19 +1272,6 @@ export function App() {
             parsing={singleParsing}
             onPaste={pasteFromClipboard}
             onParse={() => startParse(input)}
-            showClipBanner={showClipBanner}
-            clipLinks={clipNewLinks}
-            clipKnownCount={clipLinks.length - clipNewLinks.length}
-            clipKnownItem={clipKnownItem}
-            onViewClipKnown={() => {
-              setClipDismissed(clipKey);
-              if (clipKnownItem) setDetail(clipKnownItem.result);
-            }}
-            onParseClip={() => {
-              setClipDismissed(clipKey);
-              startParse(clipNewLinks.join("\n"));
-            }}
-            onDismissClip={() => setClipDismissed(clipKey)}
             queue={queue}
             onParseQueue={parseQueue}
             onRemoveQueue={(url) => setQueue((prev) => prev.filter((q) => q.url !== url))}
@@ -1605,13 +1592,6 @@ function HomeTab(props: {
   parsing: boolean;
   onPaste: () => void;
   onParse: () => void;
-  showClipBanner: boolean;
-  clipLinks: string[];
-  clipKnownCount: number;
-  clipKnownItem: HistoryItem | null;
-  onViewClipKnown: () => void;
-  onParseClip: () => void;
-  onDismissClip: () => void;
   queue: QueueItem[];
   onParseQueue: () => void;
   onRemoveQueue: (url: string) => void;
@@ -1623,11 +1603,6 @@ function HomeTab(props: {
   onDeleteHistory: (item: HistoryItem) => void;
   onClearHistory: () => void;
 }) {
-  const clipSummary = (() => {
-    const counts = new Map<string, number>();
-    for (const u of props.clipLinks) counts.set(platformOfUrl(u), (counts.get(platformOfUrl(u)) ?? 0) + 1);
-    return [...counts.entries()].map(([p, n]) => `${p} ${n}`).join(" · ");
-  })();
   const inputLinks = dedupeLinks(extractLinks(props.input));
   const inputPlatforms = [...new Set(inputLinks.map((u) => platformOfUrl(u)))];
 
@@ -1759,43 +1734,6 @@ function HomeTab(props: {
         </p>
       </section>
 
-      {props.showClipBanner && (
-        <section className="mt-3 flex items-center gap-3 rounded-3xl border-2 border-[var(--ink)] bg-[var(--theme-soft)] p-4">
-          <p className="min-w-0 flex-1 text-sm font-semibold">
-            {props.clipLinks.length > 0 ? (
-              <>
-                剪贴板有 {props.clipLinks.length} 条新链接：{clipSummary}
-                {props.clipKnownCount > 0 && `（另有 ${props.clipKnownCount} 条解析过了，已忽略）`}
-                {props.clipLinks.length === 1 && props.clipKnownCount === 0 && (
-                  <span className="block text-xs font-normal text-[var(--dim)]">只检测到当前复制的这条，输入法剪贴板历史里的多条读不到，要批量就把几条一起复制或粘进输入框。</span>
-                )}
-              </>
-            ) : (
-              <>这条解析过了{props.clipKnownItem?.title ? `：「${props.clipKnownItem.title.slice(0, 30)}」` : ""}，不用重复解析。</>
-            )}
-          </p>
-          {props.clipLinks.length > 0 ? (
-            <button
-              type="button"
-              onClick={props.onParseClip}
-              className="shrink-0 rounded-2xl bg-[var(--ink)] px-5 py-3 font-bold text-white"
-            >
-              解析它
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={props.onViewClipKnown}
-              className="shrink-0 rounded-2xl bg-[var(--ink)] px-5 py-3 font-bold text-white"
-            >
-              查看结果
-            </button>
-          )}
-          <button type="button" aria-label="忽略剪贴板链接" onClick={props.onDismissClip} className="shrink-0 p-1 text-[var(--dim)]">
-            <X size={18} aria-hidden />
-          </button>
-        </section>
-      )}
 
       {props.queue.length > 0 && (
         <section aria-label="待解析队列" className="mt-3 rounded-3xl border-2 border-[var(--ink)] bg-white p-4 shadow-[5px_5px_0_var(--theme)]">
