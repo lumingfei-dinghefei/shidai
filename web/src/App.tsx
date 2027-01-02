@@ -76,10 +76,16 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 2.5";
+const VERSION = "拾袋应用版 2.6";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "2.6",
+    items: [
+      "一键二维码登录：平台登录页点「登录抖音 / 登录微博」直接弹出二维码登录，网页登录降为次要小按钮；详情页评论区未登录点登录也直达二维码",
+    ],
+  },
   {
     version: "2.5",
     items: [
@@ -3743,7 +3749,7 @@ function CommentImagesSection(props: {
     setState("done");
   }
   async function loginThenLoad() {
-    const ok = await douyinOpenLogin();
+    const ok = await douyinOpenQrLogin();
     setDyLoggedIn(ok);
     if (ok) load();
     else props.showToast("还没登录抖音，登录后才能拿评论区图片。");
@@ -3806,7 +3812,7 @@ function CommentImagesSection(props: {
           className="mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink)] px-4 py-3.5 font-extrabold text-white"
         >
           <ImageIcon size={18} aria-hidden />
-          {r.platform === "抖音" && !dyLoggedIn ? "先登录抖音，再拿评论图片" : "扫评论区图片"}
+          {r.platform === "抖音" && !dyLoggedIn ? "登录抖音（二维码），再拿评论图片" : "扫评论区图片"}
         </button>
       )}
       {state === "loading" && (
@@ -3822,7 +3828,7 @@ function CommentImagesSection(props: {
             onClick={() => (data.needLogin ? loginThenLoad() : load())}
             className="mt-2 w-full rounded-full border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold"
           >
-            {data.needLogin ? "打开抖音登录" : "再试一次"}
+            {data.needLogin ? "打开抖音二维码登录" : "再试一次"}
           </button>
         </div>
       )}
@@ -4024,21 +4030,21 @@ function PlatformLoginPage(props: {
       </p>
       <p className="mt-1 text-sm leading-relaxed text-[var(--dim)]">{desc}</p>
       {loggedIn !== null && (
-        <div className="mt-3 flex gap-2">
+        <div className="mt-3 flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void onLogin()}
+            onClick={() => void (onQrLogin ?? onLogin)()}
             className="flex-1 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white"
           >
-            网页登录{name}
+            登录{name}
           </button>
           {onQrLogin && (
             <button
               type="button"
-              onClick={() => void onQrLogin()}
-              className="flex-1 rounded-full border-2 border-[var(--ink)] bg-[var(--theme-soft)] px-4 py-3 font-extrabold"
+              onClick={() => void onLogin()}
+              className="shrink-0 rounded-full border-2 border-[var(--ink)] bg-[var(--theme-soft)] px-3 py-2 text-sm font-bold"
             >
-              二维码登录
+              网页登录
             </button>
           )}
           {loggedIn && (
