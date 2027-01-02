@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 3.8";
+const VERSION = "拾袋应用版 3.9";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "3.9",
+    items: [
+      "抖音桌面环境模拟：布局宽已是 1280、区号 +86，登录弹窗却仍是无扫码窄版——抖音还会看设备特征（是否移动设备、触摸点、指针类型、屏幕尺寸），应用内网页仍被认成移动触摸设备。现在抖音页面早期就把这些特征模拟成 Windows 桌面电脑（非移动、触摸点 0、鼠标指针、1920x1080 屏），目标让登录弹窗出宽版扫码二维码",
+      "可视诊断日志新增环境实况（移动标记/平台/触摸/指针/屏幕/缩放比），一眼确认桌面环境模拟有没有生效",
+    ],
+  },
   {
     version: "3.8",
     items: [

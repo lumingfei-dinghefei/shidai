@@ -69,6 +69,65 @@ public class DouyinWeb {
     }
 
     /**
+     * 桌面环境模拟（3.9，豆包分析）：只改 UA/viewport 不够——布局宽已是
+     * 1280、区号 +86，弹窗仍是无扫码窄版。抖音登录组件还会看
+     * navigator.userAgentData.mobile、maxTouchPoints、pointer/hover、
+     * screen 尺寸、devicePixelRatio 等，WebView 仍报移动触摸设备就走
+     * 窄版手机号登录。所以页面早期注入覆盖这些特征为 Windows 桌面值：
+     * userAgentData.mobile=false/platform=Windows、maxTouchPoints=0、
+     * pointer fine/hover hover、screen 1920x1080、devicePixelRatio=1。
+     * 注入两处：主文档解析前（desktopDocumentResponse 把脚本插到 head
+     * 最前，赶在页面脚本前）+ onPageStarted evaluateJavascript 兜底
+     * （不受页面 CSP 限制）。UA 本身已是完整 Windows Chrome 桌面 UA，
+     * 无 Android/Mobile/wv 标记；userAgentData brands 版本与 UA 对齐（120）。
+     */
+    static final String DESKTOP_ENV_JS =
+            "(function(){if(window.__shidaiDesktopEnv)return 'already';"
+            + "window.__shidaiDesktopEnv=true;"
+            + "function def(o,k,v){try{Object.defineProperty(o,k,{configurable:true,get:function(){return v;}});}catch(e){}}"
+            + "def(navigator,'maxTouchPoints',0);"
+            + "def(navigator,'platform','Win32');"
+            + "def(navigator,'vendor','Google Inc.');"
+            + "def(navigator,'hardwareConcurrency',8);"
+            + "def(navigator,'deviceMemory',8);"
+            + "var uad={brands:[{brand:'Google Chrome',version:'120'},"
+            + "{brand:'Chromium',version:'120'},{brand:'Not A(Brand',version:'24'}],"
+            + "mobile:false,platform:'Windows',"
+            + "getHighEntropyValues:function(){return Promise.resolve({"
+            + "brands:[{brand:'Google Chrome',version:'120.0.6099.230'},"
+            + "{brand:'Chromium',version:'120.0.6099.230'},"
+            + "{brand:'Not A(Brand',version:'24.0.0.0'}],"
+            + "mobile:false,platform:'Windows',platformVersion:'15.0.0',"
+            + "architecture:'x86',bitness:'64',model:'',uaFullVersion:'120.0.6099.230'});},"
+            + "toJSON:function(){return{brands:this.brands,mobile:false,platform:'Windows'};}};"
+            + "def(navigator,'userAgentData',uad);"
+            + "def(window,'devicePixelRatio',1);"
+            + "try{var sc=window.screen;"
+            + "def(sc,'width',1920);def(sc,'height',1080);"
+            + "def(sc,'availWidth',1920);def(sc,'availHeight',1040);"
+            + "def(sc,'availLeft',0);def(sc,'availTop',0);"
+            + "def(sc,'colorDepth',24);def(sc,'pixelDepth',24);}catch(e){}"
+            + "try{delete window.ontouchstart;}catch(e){}"
+            + "try{var omm=window.matchMedia.bind(window);"
+            + "window.matchMedia=function(q){var r=omm(q);var m=r.matches;"
+            + "if(/pointer:\\s*fine|any-pointer:\\s*fine/.test(q))m=true;"
+            + "else if(/pointer:\\s*coarse|any-pointer:\\s*coarse/.test(q))m=false;"
+            + "else if(/hover:\\s*hover|any-hover:\\s*hover/.test(q))m=true;"
+            + "else if(/hover:\\s*none|any-hover:\\s*none/.test(q))m=false;"
+            + "return{matches:m,media:q,onchange:null,"
+            + "addListener:function(f){try{r.addListener(f);}catch(e){}},"
+            + "removeListener:function(f){try{r.removeListener(f);}catch(e){}},"
+            + "addEventListener:function(t,f){try{r.addEventListener(t,f);}catch(e){}},"
+            + "removeEventListener:function(t,f){try{r.removeEventListener(t,f);}catch(e){}},"
+            + "dispatchEvent:function(ev){try{return r.dispatchEvent(ev);}catch(e){return false;}}};};"
+            + "}catch(e){}"
+            + "return 'ok';})()";
+
+    static void applyDesktopEnv(WebView view) {
+        view.evaluateJavascript(DESKTOP_ENV_JS, null);
+    }
+
+    /**
      * 真桌面布局：页面加载后再改 meta viewport，Chromium 不会因此重排，
      * 实际布局宽仍是手机窄屏（innerWidth≈400），抖音按窄屏给无扫码区的
      * 窄版登录弹窗（+86 也只有验证码/密码），浏览器电脑模式因布局宽
@@ -93,6 +152,10 @@ public class DouyinWeb {
             conn.setRequestProperty("Accept",
                     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
             conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
+            conn.setRequestProperty("Sec-CH-UA",
+                    "\"Google Chrome\";v=\"120\", \"Chromium\";v=\"120\", \"Not A(Brand\";v=\"24\"");
+            conn.setRequestProperty("Sec-CH-UA-Mobile", "?0");
+            conn.setRequestProperty("Sec-CH-UA-Platform", "\"Windows\"");
             conn.setRequestProperty("Accept-Encoding", "identity");
             String cookie = CookieManager.getInstance().getCookie(url);
             if (cookie != null && cookie.length() > 0) {
@@ -133,9 +196,10 @@ public class DouyinWeb {
                     .compile("(?i)<head[^>]*>").matcher(html);
             if (head.find()) {
                 html = html.substring(0, head.end()) + meta
+                        + "<script>" + DESKTOP_ENV_JS + "</script>"
                         + html.substring(head.end());
             } else {
-                html = meta + html;
+                html = meta + "<script>" + DESKTOP_ENV_JS + "</script>" + html;
             }
             Map<String, String> respHeaders = new HashMap<String, String>();
             respHeaders.put("Cache-Control", "no-store");
@@ -401,7 +465,7 @@ public class DouyinWeb {
             @Override
             public void onPageStarted(WebView view, String url,
                                       android.graphics.Bitmap favicon) {
-                if (browserDesktopMode) applyDesktopViewport(view);
+                if (browserDesktopMode) { applyDesktopViewport(view); applyDesktopEnv(view); }
                 if (browserAddressBar != null && url != null
                         && !browserAddressBar.hasFocus()) {
                     browserAddressBar.setText(url);
@@ -411,7 +475,7 @@ public class DouyinWeb {
             @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
-                if (browserDesktopMode) applyDesktopViewport(view);
+                if (browserDesktopMode) { applyDesktopViewport(view); applyDesktopEnv(view); }
                 if (browserAddressBar != null && url != null
                         && !browserAddressBar.hasFocus()) {
                     browserAddressBar.setText(url);
@@ -556,8 +620,16 @@ public class DouyinWeb {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url,
+                                      android.graphics.Bitmap favicon) {
+                applyDesktopViewport(view);
+                applyDesktopEnv(view);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 applyDesktopViewport(view);
+                applyDesktopEnv(view);
                 scrollComments(view);
             }
         });

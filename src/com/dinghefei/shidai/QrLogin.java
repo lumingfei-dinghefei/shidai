@@ -257,8 +257,15 @@ public class QrLogin {
             + "var ir=im.getBoundingClientRect();"
             + "if(ir.width>=50&&ir.width<=520&&ir.height>=50&&ir.height<=520"
             + "&&Math.abs(ir.width-ir.height)<=ir.width*0.2)qr++;}"
+            + "var uad=navigator.userAgentData;"
+            + "var env=(uad?String(uad.mobile):'无')+'/'+(uad?uad.platform:'无')"
+            + "+'/触摸'+navigator.maxTouchPoints"
+            + "+'/'+(matchMedia('(pointer: fine)').matches?'fine':'-')"
+            + "+(matchMedia('(pointer: coarse)').matches?'coarse':'-')"
+            + "+'/'+(matchMedia('(hover: hover)').matches?'hover':'-')"
+            + "+'/屏'+screen.width+'x'+screen.height+'/dpr'+window.devicePixelRatio;"
             + "return 'PAGE|'+document.readyState+'|'+login+'|'+popup+'|'+qr+'|'+location.pathname"
-            + "+'|'+dialog+'|'+area+'|'+innerWidth+'|'+dw;"
+            + "+'|'+dialog+'|'+area+'|'+innerWidth+'|'+dw+'|'+env;"
             + "})()";
     static final String QR_RECT_JS = "(function(){"
             + "function vis(e){var r=e.getBoundingClientRect();var s=getComputedStyle(e);"
@@ -442,13 +449,13 @@ public class QrLogin {
             }
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-                if (isDouyin()) DouyinWeb.applyDesktopViewport(view);
+                if (isDouyin()) { DouyinWeb.applyDesktopViewport(view); DouyinWeb.applyDesktopEnv(view); }
                 if (!isDouyin()) logDiag("页面:开始加载 " + hostPath(url));
             }
             @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
-                if (isDouyin()) DouyinWeb.applyDesktopViewport(view);
+                if (isDouyin()) { DouyinWeb.applyDesktopViewport(view); DouyinWeb.applyDesktopEnv(view); }
                 pageFinishCount++;
                 if (isDouyin()) {
                     if (!douyinPageOpened) {
@@ -957,6 +964,7 @@ public class QrLogin {
         String area = f.length > 7 ? f[7] : "";
         String layoutW = f.length > 8 ? f[8] : "";
         String dialogW = f.length > 9 ? f[9] : "";
+        String env = f.length > 10 ? f[10] : "";
         logDiag("页面实况:加载=" + f[1]
                 + " 登录按钮=" + ("1".equals(f[2]) ? "有" : "无")
                 + " 扫码弹窗=" + ("1".equals(f[3]) ? "有" : "无")
@@ -964,7 +972,8 @@ public class QrLogin {
                 + " 地区区号=" + (area.length() > 0 ? area : "未显示")
                 + " 布局宽=" + layoutW
                 + ("1".equals(dialog) ? " 弹窗宽=" + dialogW : "")
-                + " 方形图候选=" + f[4] + " 路径=" + f[5]);
+                + " 方形图候选=" + f[4] + " 路径=" + f[5]
+                + (env.length() > 0 ? " 环境=" + env : ""));
         // 窄屏诊断：+86 正常但布局宽还是手机窄屏 = 桌面 viewport 没生效，
         // 抖音只给无扫码区的窄版弹窗（布局宽应为 1280）
         if (isDouyin() && "1".equals(dialog) && !"1".equals(f[3])
