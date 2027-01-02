@@ -1,7 +1,7 @@
 /*
  * 拾袋 · 国内平台解析器（parsers-domestic.js）
  * UMD：WebView 里挂全局 ShiDaiParsers.domestic（数组），Node 里 module.exports = 同一数组。
- * 契约见 CONTRACT（解析器契约，见 parsers-core.js 头部说明）。
+ * 契约见 ~/workspace/shi-dai-app/CONTRACT.md。
  *
  * 规矩：
  * - 只抓公开页面 / 公开接口，不带账号 Cookie，不绕会员 / DRM / 付费墙。
@@ -440,6 +440,7 @@
 
   function douyinBuild(ctx, aweme, kindHint) {
     var result = mkResult('抖音', ctx.url);
+    if (aweme.aweme_id) result.workId = 'douyin:' + aweme.aweme_id;
     result.desc = aweme.desc || '';
     result.title = result.desc.split('\n')[0].slice(0, 80) || '抖音作品';
     result.author = (aweme.author && aweme.author.nickname) || '';

@@ -26,14 +26,16 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import Hls from "hls.js";
-import { api, type ApiResponse } from "./api";
+import { api, historyDedupeKey, type ApiResponse } from "./api";
 import { Android, clipboardText, copyViaBridge, hasAndroid } from "./bridge";
 import { Toolbox } from "./Toolbox";
 import {
   downloadImagesAndMusic,
   downloadUrl,
   downloadVideoAndAudio,
+  dedupeLinks,
   extractLinks,
+  linkDedupeKey,
   fmtBytes,
   fmtCount,
   mediaFilename,
@@ -65,7 +67,7 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 1.6";
+const VERSION = "拾袋应用版 1.7";
 
 // ---------- 解析超时自动取消 + 手动中断 ----------
 // 单条/批量每条最多等 75 秒；到点自动取消，不再一直试。
@@ -732,7 +734,7 @@ export function App() {
   const peekClipboard = useCallback(async () => {
     try {
       const text = hasAndroid ? clipboardText() : await navigator.clipboard.readText();
-      const links = extractLinks(text);
+      const links = dedupeLinks(extractLinks(text));
       setClipLinks(links);
     } catch {
       /* no permission yet */
@@ -742,13 +744,34 @@ export function App() {
   useEffect(() => {
     peekClipboard();
     const onFocus = () => peekClipboard();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") peekClipboard();
+    };
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [peekClipboard]);
 
   const clipKey = clipLinks.join("\n");
+  // 剪贴板去重：已在历史里的同一作品不再提示「解析它」
+  const historyItems = historyQuery.data?.items ?? [];
+  const clipKnownItem = clipLinks
+    .map((u) => historyItems.find((h) => historyDedupeKey(h) === linkDedupeKey(u) || h.url === u))
+    .find(Boolean) ?? null;
+  const clipNewLinks = dedupeLinks(clipLinks).filter(
+    (u) => !historyItems.some((h) => historyDedupeKey(h) === linkDedupeKey(u) || h.url === u),
+  );
   const showClipBanner =
     clipLinks.length > 0 && clipKey !== clipDismissed && extractLinks(input).join("\n") !== clipKey;
+  // 详情页新链接提示：复制了新链接回应用，停在详情页也能一键去解析；
+  // 已解析过的（clipNewLinks 已过滤历史）与当前作品相同的都不弹，忽略后同内容不再弹。
+  const detailKey = detail ? historyDedupeKey({ url: detail.sourceUrl, result: detail }) : "";
+  const detailNewLinks = clipNewLinks.filter((u) => linkDedupeKey(u) !== detailKey);
+  const showDetailClipPrompt =
+    !!detail && detailNewLinks.length > 0 && clipKey !== clipDismissed && !singleParsing;
 
   async function pasteFromClipboard() {
     try {
@@ -885,7 +908,7 @@ export function App() {
   );
 
   function startParse(text: string) {
-    const links = extractLinks(text);
+    const links = dedupeLinks(extractLinks(text));
     if (!links.length) {
       setInputError("没识别到链接。把分享口令整段粘进来就行，链接藏在里面也能分解出来。");
       return;
@@ -1027,10 +1050,16 @@ export function App() {
             onPaste={pasteFromClipboard}
             onParse={() => startParse(input)}
             showClipBanner={showClipBanner}
-            clipLinks={clipLinks}
+            clipLinks={clipNewLinks}
+            clipKnownCount={clipLinks.length - clipNewLinks.length}
+            clipKnownItem={clipKnownItem}
+            onViewClipKnown={() => {
+              setClipDismissed(clipKey);
+              if (clipKnownItem) setDetail(clipKnownItem.result);
+            }}
             onParseClip={() => {
               setClipDismissed(clipKey);
-              startParse(clipLinks.join("\n"));
+              startParse(clipNewLinks.join("\n"));
             }}
             onDismissClip={() => setClipDismissed(clipKey)}
             history={historyQuery.data?.items ?? []}
@@ -1129,6 +1158,36 @@ export function App() {
           setConfirm={setConfirm}
           showToast={showToast}
         />
+      )}
+
+      {showDetailClipPrompt && (
+        <div className="fixed inset-x-0 top-0 z-50 px-4 pt-safe" role="alertdialog" aria-label="检测到新链接">
+          <div className="mx-auto mt-3 flex w-full max-w-2xl items-center gap-3 rounded-3xl border-2 border-[var(--ink)] bg-[var(--theme-soft)] p-4 shadow-[5px_5px_0_var(--theme)]">
+            <p className="min-w-0 flex-1 text-sm font-bold">
+              检测到新链接{detailNewLinks.length > 1 ? `（${detailNewLinks.length} 条）` : `（${platformOfUrl(detailNewLinks[0] ?? "")}）`}，是否现在解析？
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setClipDismissed(clipKey);
+                setDetail(null);
+                setTab("home");
+                setInput(detailNewLinks.join("\n"));
+                startParse(detailNewLinks.join("\n"));
+              }}
+              className="shrink-0 whitespace-nowrap rounded-2xl bg-[var(--ink)] px-5 py-3 font-bold text-white"
+            >
+              现在解析
+            </button>
+            <button
+              type="button"
+              onClick={() => setClipDismissed(clipKey)}
+              className="shrink-0 whitespace-nowrap rounded-2xl border-2 border-[var(--ink)] bg-white px-4 py-3 font-bold text-[var(--ink)]"
+            >
+              忽略
+            </button>
+          </div>
+        </div>
       )}
 
       {confirm && (
@@ -1302,6 +1361,9 @@ function HomeTab(props: {
   onParse: () => void;
   showClipBanner: boolean;
   clipLinks: string[];
+  clipKnownCount: number;
+  clipKnownItem: HistoryItem | null;
+  onViewClipKnown: () => void;
   onParseClip: () => void;
   onDismissClip: () => void;
   history: HistoryItem[];
@@ -1316,7 +1378,7 @@ function HomeTab(props: {
     for (const u of props.clipLinks) counts.set(platformOfUrl(u), (counts.get(platformOfUrl(u)) ?? 0) + 1);
     return [...counts.entries()].map(([p, n]) => `${p} ${n}`).join(" · ");
   })();
-  const inputLinks = extractLinks(props.input);
+  const inputLinks = dedupeLinks(extractLinks(props.input));
   const inputPlatforms = [...new Set(inputLinks.map((u) => platformOfUrl(u)))];
 
   return (
@@ -1433,15 +1495,35 @@ function HomeTab(props: {
       {props.showClipBanner && (
         <section className="mt-3 flex items-center gap-3 rounded-3xl border-2 border-[var(--ink)] bg-[var(--theme-soft)] p-4">
           <p className="min-w-0 flex-1 text-sm font-semibold">
-            剪贴板有 {props.clipLinks.length} 条链接：{clipSummary}
+            {props.clipLinks.length > 0 ? (
+              <>
+                剪贴板有 {props.clipLinks.length} 条新链接：{clipSummary}
+                {props.clipKnownCount > 0 && `（另有 ${props.clipKnownCount} 条解析过了，已忽略）`}
+                {props.clipLinks.length === 1 && props.clipKnownCount === 0 && (
+                  <span className="block text-xs font-normal text-[var(--dim)]">只检测到当前复制的这条，输入法剪贴板历史里的多条读不到，要批量就把几条一起复制或粘进输入框。</span>
+                )}
+              </>
+            ) : (
+              <>这条解析过了{props.clipKnownItem?.title ? `：「${props.clipKnownItem.title.slice(0, 30)}」` : ""}，不用重复解析。</>
+            )}
           </p>
-          <button
-            type="button"
-            onClick={props.onParseClip}
-            className="shrink-0 rounded-2xl bg-[var(--ink)] px-5 py-3 font-bold text-white"
-          >
-            解析它
-          </button>
+          {props.clipLinks.length > 0 ? (
+            <button
+              type="button"
+              onClick={props.onParseClip}
+              className="shrink-0 rounded-2xl bg-[var(--ink)] px-5 py-3 font-bold text-white"
+            >
+              解析它
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={props.onViewClipKnown}
+              className="shrink-0 rounded-2xl bg-[var(--ink)] px-5 py-3 font-bold text-white"
+            >
+              查看结果
+            </button>
+          )}
           <button type="button" aria-label="忽略剪贴板链接" onClick={props.onDismissClip} className="shrink-0 p-1 text-[var(--dim)]">
             <X size={18} aria-hidden />
           </button>
@@ -1505,6 +1587,11 @@ function HomeTab(props: {
                     <span className="font-normal text-[var(--dim)]">
                       {new Date(item.createdAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
                     </span>
+                    {(item.parseCount ?? 1) > 1 && (
+                      <span className="rounded-full bg-[var(--theme-soft)] px-2 py-0.5 font-bold text-[var(--dim)]">
+                        解析过 {item.parseCount} 次
+                      </span>
+                    )}
                     <button
                       type="button"
                       aria-label={`删除这条历史：${item.title || item.url}`}
@@ -2570,10 +2657,13 @@ function DetailSheet(props: {
     () => new Set(r.images.map((_, i) => i)),
   );
   const [includeMusic, setIncludeMusic] = useState(true);
+  // 图集多时默认折叠只显前 6 张，展开/收起不影响选择状态
+  const [galleryExpanded, setGalleryExpanded] = useState(false);
   const imagesKey = r.images.join("\n");
   useEffect(() => {
     setSelectedImages(new Set(r.images.map((_, i) => i)));
     setIncludeMusic(true);
+    setGalleryExpanded(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [imagesKey, r.sourceUrl]);
   const selectedList = [...selectedImages].filter((i) => i < r.images.length).sort((a, b) => a - b);
@@ -2780,16 +2870,17 @@ function DetailSheet(props: {
             )}
             {r.images.length > 1 && (
               <>
-              <div className="mb-2 flex items-center gap-2">
-                <span className="text-sm font-bold">已选 {selectedList.length} / {r.images.length} 张</span>
-                <button type="button" onClick={() => setSelectedImages(new Set(r.images.map((_, i) => i)))}
-                  className="rounded-full border-2 border-[var(--ink)] bg-white px-3 py-1 text-sm font-bold">全选</button>
-                <button type="button" onClick={() => setSelectedImages(new Set())}
-                  className="rounded-full border-2 border-[var(--border)] bg-white px-3 py-1 text-sm font-bold text-[var(--dim)]">全不选</button>
-                <span className="ml-auto text-xs text-[var(--dim)]">点图预览 · 点↓只下这张</span>
+              <div className="mb-2 flex flex-nowrap items-center gap-2">
+                <span className="shrink-0 whitespace-nowrap text-sm font-bold">已选 {selectedList.length} / {r.images.length} 张</span>
+                <button type="button"
+                  onClick={() => setSelectedImages(selectedList.length === r.images.length ? new Set() : new Set(r.images.map((_, i) => i)))}
+                  className="shrink-0 whitespace-nowrap rounded-full border-2 border-[var(--ink)] bg-white px-3 py-1 text-sm font-bold">
+                  {selectedList.length === r.images.length ? "全不选" : "全选"}
+                </button>
+                <span className="ml-auto hidden shrink-0 whitespace-nowrap text-xs text-[var(--dim)] min-[420px]:inline">点图预览 · 点↓只下这张</span>
               </div>
               <div className={`grid gap-2 ${r.images.length <= 6 ? "grid-cols-2" : "grid-cols-3"}`}>
-                {r.images.map((src, i) => {
+                {(galleryExpanded ? r.images : r.images.slice(0, 6)).map((src, i) => {
                   const picked = selectedImages.has(i);
                   return (
                     <div key={src + i} className="relative">
@@ -2837,6 +2928,13 @@ function DetailSheet(props: {
                   );
                 })}
               </div>
+              {r.images.length > 6 && (
+                <button type="button" onClick={() => setGalleryExpanded((v) => !v)}
+                  aria-expanded={galleryExpanded}
+                  className="mt-2 w-full whitespace-nowrap rounded-full border-2 border-[var(--ink)] bg-white px-4 py-2.5 text-sm font-extrabold text-[var(--ink)]">
+                  {galleryExpanded ? "收起（只显示前 6 张）" : `展开全部 ${r.images.length} 张`}
+                </button>
+              )}
               </>
             )}
             {!r.videoUrl && r.images.length === 0 && r.cover && (

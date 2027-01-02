@@ -3,7 +3,9 @@
 import { Mp3Encoder } from "@breezystack/lamejs";
 import { Android, downloadViaBridge, extractAudioViaBridge, hasAndroid, isWifiNow, saveBlobViaBridge } from "./bridge";
 
-const URL_RE = /https?:\/\/[^\s<>"'，。；、）】」』]+/gi;
+// 链接字符集不含中文/全角：分享口令里链接常紧贴中文（如「看这个https://…/还有这个https://…」），
+// 贪婪匹配会把两条链接和中间中文吞成一条，必须在中文处断开。
+const URL_RE = /https?:\/\/[^\s<>"'，。；、）】」』\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]+/gi;
 // 分享文本里有时只有裸域名（x.com/...、youtu.be/...、v.douyin.com/...）
 const BARE_RE =
   /(?<![\w@.-])((?:[\w-]+\.)+(?:com|cn|tv|net|me|be|watch|it|jp|ru|am|ly|fm)(?:\/[^\s<>"'，。；、）】」』]*)?)/gi;
@@ -12,13 +14,92 @@ const KNOWN_BARE_HOSTS =
 
 export function extractLinks(text: string): string[] {
   const found = text.match(URL_RE) ?? [];
-  const cleaned = found.map((u) => u.replace(/[.,;:!?]+$/, ""));
+  // 两条链接无分隔紧贴时（…/https://…）拆开，别吞成一条
+  const cleaned = found
+    .flatMap((u) => u.split(/(?=https?:\/\/)/i))
+    .map((u) => u.replace(/[.,;:!?]+$/, ""))
+    .filter((u) => /^https?:\/\//i.test(u));
   const rest = text.replace(URL_RE, " ");
   for (const m of rest.matchAll(BARE_RE)) {
     const bare = (m[1] ?? "").replace(/[.,;:!?]+$/, "");
     if (bare && KNOWN_BARE_HOSTS.test(bare)) cleaned.push(`https://${bare}`);
   }
   return [...new Set(cleaned)];
+}
+
+/* ---------- 链接去重：同一作品只认一条 ----------
+ * 规范化 URL（去 www/尾斜杠/追踪参数/参数排序）+ 常见平台作品 ID 提取，
+ * 让同一作品的短链、长链、带参数分享链尽量落到同一个 key。 */
+const TRACKING_PARAMS =
+  /^(utm_|share|spm|from|source|ref|refer|timestamp|ts|_t|_r|igsh|si|feature|app|is_copy_url|is_from_webapp|sender_device|web_id|u_code|did|iid|sec_uid|previous_page|enter_from|enter_method|action_type|checksum|token|sign|signature|xsec_source|xhsshare|appuid|apptime|share_id|share_token|share_from|share_medium|share_plat|share_session_id|share_source|share_tag|share_timestamp|share_type|share_user_id|share_version|share_way|shareid|sharetoken|shareuid|shareurl|shareway|shareweibo|sharewx|sharexhs|sharezhihu|sharebilibili|sharedouyin|sharekuaishou|sharexiaohongshu|sharewechat|shareqq|shareweibo|sharezhihu|sharebilibili|sharedouyin|sharekuaishou|sharexiaohongshu|sharewechat|shareqq)/i;
+
+export function canonicalUrl(raw: string): string {
+  try {
+    const u = new URL(raw.trim());
+    u.protocol = "https:";
+    u.hostname = u.hostname.toLowerCase().replace(/^www\./, "").replace(/^m\./, "");
+    u.hash = "";
+    const keep: Array<[string, string]> = [];
+    u.searchParams.forEach((v, k) => {
+      if (!TRACKING_PARAMS.test(k)) keep.push([k, v]);
+    });
+    keep.sort((a, b) => a[0].localeCompare(b[0]));
+    u.search = "";
+    keep.forEach(([k, v]) => u.searchParams.append(k, v));
+    let s = u.toString();
+    if (s.endsWith("/")) s = s.slice(0, -1);
+    return s;
+  } catch {
+    return raw.trim().replace(/\/+$/, "");
+  }
+}
+
+/** 从链接里提取平台作品 ID；提取不到返回空串。 */
+export function workIdFromUrl(raw: string): string {
+  const u = String(raw || "");
+  const rules: Array<[RegExp, string]> = [
+    [/douyin\.com\/(?:share\/)?(?:video|note)\/(\d{6,})/i, "douyin"],
+    [/iesdouyin\.com\/share\/(?:video|note)\/(\d{6,})/i, "douyin"],
+    [/[?&]modal_id=(\d{6,})/i, "douyin"],
+    [/kuaishou\.com\/(?:short-video|fw\/photo|photo)\/([A-Za-z0-9_-]+)/i, "kuaishou"],
+    [/xiaohongshu\.com\/(?:explore|discovery\/item)\/([A-Za-z0-9]+)/i, "xiaohongshu"],
+    [/bilibili\.com\/video\/(BV[0-9A-Za-z]+|av\d+)/i, "bilibili"],
+    [/b23\.tv\/([A-Za-z0-9]+)/i, "b23"],
+    [/weibo\.(?:com|cn)\/(?:detail|status)\/([A-Za-z0-9]+)/i, "weibo"],
+    [/zhihu\.com\/(?:question\/\d+\/answer|answer|p)\/(\d+)/i, "zhihu"],
+    [/youtube\.com\/watch\?[^#]*\bv=([A-Za-z0-9_-]{6,})/i, "youtube"],
+    [/youtube\.com\/shorts\/([A-Za-z0-9_-]{6,})/i, "youtube"],
+    [/youtu\.be\/([A-Za-z0-9_-]{6,})/i, "youtube"],
+    [/tiktok\.com\/@[^/]+\/video\/(\d+)/i, "tiktok"],
+    [/(?:twitter|x)\.com\/[^/]+\/status\/(\d+)/i, "x"],
+    [/instagram\.com\/(?:p|reel|reels)\/([A-Za-z0-9_-]+)/i, "instagram"],
+    [/reddit\.com\/r\/[^/]+\/comments\/([A-Za-z0-9]+)/i, "reddit"],
+    [/music\.163\.com\/[^#]*\bsong\?id=(\d+)/i, "netease"],
+    [/y\.qq\.com\/[^#]*songmid=([A-Za-z0-9]+)/i, "qqmusic"],
+  ];
+  for (const [re, plat] of rules) {
+    const m = u.match(re);
+    if (m) return `${plat}:${m[1]}`;
+  }
+  return "";
+}
+
+/** 一条链接的去重 key：优先作品 ID，否则规范化 URL。 */
+export function linkDedupeKey(url: string): string {
+  return workIdFromUrl(url) || `url:${canonicalUrl(url)}`;
+}
+
+/** 链接列表按作品去重，保留第一次出现的那条。 */
+export function dedupeLinks(links: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const u of links) {
+    const k = linkDedupeKey(u);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(u);
+  }
+  return out;
 }
 
 const PLATFORM_HOSTS: Array<[RegExp, string]> = [

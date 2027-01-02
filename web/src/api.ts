@@ -3,6 +3,7 @@
 // （assets/js/parsers-*.js，挂 window.ShiDaiParsers）+ Android 桥 +
 // localStorage 持久化。影视相关接口（选集/聚合/自定义源）已按用户要求删除。
 import { httpViaBridge, registerHeaders } from "./bridge";
+import { canonicalUrl, linkDedupeKey, workIdFromUrl } from "./lib";
 
 export type MediaFormat = {
   id: string;
@@ -44,6 +45,8 @@ export type ParseResult = {
   location: string;
   note: string;
   embedUrl: string;
+  /** 平台作品稳定标识（如 douyin:123），历史去重用；旧数据可能没有。 */
+  workId?: string;
   seriesTitle: string;
   totalEpisodes: number;
   episodes: never[];
@@ -62,6 +65,10 @@ export type HistoryItem = {
   error: string;
   createdAt: string;
   result: ParseResult;
+  /** 同一作品重复解析的次数（去重合并后累计）。 */
+  parseCount?: number;
+  /** 去重 key（作品 ID 或规范化 URL），旧数据加载时补算。 */
+  dedupeKey?: string;
 };
 
 export type Settings = {
@@ -149,7 +156,7 @@ type OldResult = {
   videos?: Array<{ url: string; label?: string; quality?: string | number; size?: number; mime?: string }>;
   images?: string[];
   audio?: { url: string; title?: string; author?: string } | null;
-  sourceUrl?: string; note?: string;
+  sourceUrl?: string; note?: string; workId?: string;
 };
 /** 发布时间格式化成空间版样子：2027-01-01 09:40:00（手机本地时区）。
  * 本地解析器给的是 ISO（2027-01-01T01:40:00.000Z），不能原样上屏；
@@ -199,10 +206,50 @@ function convertOldResult(old: OldResult, url: string): ParseResult {
     collect: old.stats?.collects ?? null, share: old.stats?.shares ?? null,
     recommend: old.stats?.recommends ?? null,
   };
+  r.workId = old.workId || workIdFromUrl(r.sourceUrl) || workIdFromUrl(url) || undefined;
   r.kind = r.videoUrl ? "video" : r.images.length ? "images" : r.musicUrl ? "audio" : "unknown";
   r.ok = r.kind !== "unknown";
   r.note = old.note ?? "";
   return r;
+}
+
+/** 一条历史的去重 key：作品 ID 优先，其次链接规范化，最后标题+作者+发布时间兜底
+ * （同一作品不同短链、旧数据没存作品 ID 时靠它合并）。 */
+export function historyDedupeKey(h: {
+  url: string; platform?: string; title?: string; author?: string;
+  result?: ParseResult | null; dedupeKey?: string;
+}): string {
+  if (h.dedupeKey) return h.dedupeKey;
+  const r = h.result;
+  const wid = r?.workId || workIdFromUrl(r?.finalUrl || "") || workIdFromUrl(r?.sourceUrl || "") || workIdFromUrl(h.url);
+  if (wid) return wid;
+  const title = (h.title || r?.title || "").trim();
+  const author = (h.author || r?.author || "").trim();
+  if (r?.ok && title && author) {
+    return `work:${h.platform || r.platform}|${author}|${title}|${r.publishedAt || ""}`;
+  }
+  return `url:${canonicalUrl(h.url)}`;
+}
+
+/** 历史去重合并：同一作品只留最新一条，解析次数累计。输入须最新在前。 */
+function dedupeHistory(items: HistoryItem[]): { items: HistoryItem[]; changed: boolean } {
+  const seen = new Map<string, HistoryItem>();
+  const out: HistoryItem[] = [];
+  let changed = false;
+  for (const h of items) {
+    const key = historyDedupeKey(h);
+    const kept = seen.get(key);
+    if (kept) {
+      kept.parseCount = (kept.parseCount ?? 1) + (h.parseCount ?? 1);
+      changed = true;
+      continue;
+    }
+    if (h.dedupeKey !== key) { h.dedupeKey = key; changed = true; }
+    if (!h.parseCount) h.parseCount = 1;
+    seen.set(key, h);
+    out.push(h);
+  }
+  return { items: out, changed };
 }
 
 function loadHistory(): HistoryItem[] {
@@ -212,7 +259,10 @@ function loadHistory(): HistoryItem[] {
     items.forEach((h) => {
       if (h.result) h.result.publishedAt = fmtPublishedAt(h.result.publishedAt ?? "");
     });
-    return items;
+    // 已存在的重复历史加载时自动合并，只留最新一条
+    const merged = dedupeHistory(items);
+    if (merged.changed) lsSet("shidai2.history", merged.items.slice(0, 200));
+    return merged.items;
   }
   const old = lsGet<Array<{ id: string; at: number; url: string; result: OldResult }>>(
     "shidai.history", [],
@@ -226,11 +276,12 @@ function loadHistory(): HistoryItem[] {
       error: result.error, createdAt: new Date(h.at || Date.now()).toISOString(), result,
     };
   });
-  if (converted.length) lsSet("shidai2.history", converted);
-  return converted;
+  const mergedOld = dedupeHistory(converted);
+  if (mergedOld.items.length) lsSet("shidai2.history", mergedOld.items);
+  return mergedOld.items;
 }
 function saveHistory(items: HistoryItem[]) {
-  lsSet("shidai2.history", items.slice(0, 200));
+  lsSet("shidai2.history", dedupeHistory(items).items.slice(0, 200));
 }
 
 /* ---------- 本地解析器接入 ---------- */
@@ -313,15 +364,24 @@ export const api = {
       return { result, historyId: 0, stats: publicStats(loadStatsRaw()) };
     }
     const items = loadHistory();
-    const id = Date.now();
-    items.unshift({
-      id, url: args.url, platform: result.platform, ok: result.ok,
+    const fresh: HistoryItem = {
+      id: Date.now(), url: args.url, platform: result.platform, ok: result.ok,
       title: result.title.slice(0, 300), author: result.author.slice(0, 120),
       cover: result.cover, error: result.error,
-      createdAt: new Date().toISOString(), result,
-    });
+      createdAt: new Date().toISOString(), result, parseCount: 1,
+    };
+    fresh.dedupeKey = historyDedupeKey(fresh);
+    // 同一作品重复解析：不堆新条，更新原条时间与结果并移到最前，次数+1
+    const idx = items.findIndex((h) => historyDedupeKey(h) === fresh.dedupeKey);
+    if (idx >= 0) {
+      const prev = items[idx]!;
+      fresh.id = prev.id;
+      fresh.parseCount = (prev.parseCount ?? 1) + 1;
+      items.splice(idx, 1);
+    }
+    items.unshift(fresh);
     saveHistory(items);
-    return { result, historyId: id, stats: bumpStats() };
+    return { result, historyId: fresh.id, stats: bumpStats() };
   },
   async cancelParse(args: { jobIds: string[] }) {
     args.jobIds.forEach((id) => cancelledJobs.add(id));
