@@ -1593,7 +1593,9 @@ public class QrLogin {
         done = null;
         checker = null;
         fallback = null;
-        if (d != null) d.onDone(loggedIn);
+        // 持久修复：页面已确认登录（头像在）也算登录成功触发保存，
+        // 此前只认 Cookie 判定，页面登录了却没保存登录态。
+        if (d != null) d.onDone(loggedIn || pageLoggedConfirmed);
     }
 
     public boolean handleBack() {

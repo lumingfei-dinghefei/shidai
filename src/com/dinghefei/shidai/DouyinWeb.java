@@ -171,6 +171,11 @@ public class DouyinWeb {
                             && e.getKey().equalsIgnoreCase("Set-Cookie")
                             && e.getValue() != null) {
                         for (String v : e.getValue()) {
+                            // 持久修复：拦截取文档时服务器若下发删除登录
+                            // Cookie 的 Set-Cookie（空值/过期），不照单全收，
+                            // 否则已保存的登录态会被一次文档请求清掉，
+                            // 表现为显示已登录、打开查看页却是未登录。
+                            if (isAuthCookieDeletion(v)) continue;
                             CookieManager.getInstance().setCookie(url, v);
                         }
                     }
@@ -209,6 +214,98 @@ public class DouyinWeb {
         } catch (Exception e) {
             return null;
         }
+    }
+
+
+    // ---------- 登录 Cookie 收集/判定（持久修复） ----------
+    private static final String[] AUTH_COOKIE_NAMES = {
+            "sessionid", "sessionid_ss", "sid_tt", "sid_guard",
+            "uid_tt", "uid_tt_ss", "sid_ucp_v1", "ssid_ucp_v1",
+            "passport_auth_status", "passport_auth_status_ss"};
+
+    private static boolean isAuthCookieName(String name) {
+        for (String n : AUTH_COOKIE_NAMES) if (n.equals(name)) return true;
+        return false;
+    }
+
+    /** Set-Cookie 是否在删除登录 Cookie（空值或已过期）。 */
+    private static boolean isAuthCookieDeletion(String setCookie) {
+        try {
+            if (setCookie == null) return false;
+            String first = setCookie.split(";", 2)[0].trim();
+            int eq = first.indexOf('=');
+            if (eq < 0) return false;
+            String name = first.substring(0, eq).trim();
+            if (!isAuthCookieName(name)) return false;
+            String value = first.substring(eq + 1).trim();
+            if (value.length() == 0) return true;
+            String low = setCookie.toLowerCase();
+            if (low.contains("max-age=0") || low.contains("max-age=-")) return true;
+            if (low.contains("expires=thu, 01 jan 1970")) return true;
+            return false;
+        } catch (Exception e) { return false; }
+    }
+
+    private static java.util.LinkedHashMap<String, String> parseCookiePairs(String cookie) {
+        java.util.LinkedHashMap<String, String> map =
+                new java.util.LinkedHashMap<String, String>();
+        if (cookie == null) return map;
+        for (String pair : cookie.split(";")) {
+            String kv = pair.trim();
+            int eq = kv.indexOf('=');
+            if (eq <= 0) continue;
+            map.put(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
+        }
+        return map;
+    }
+
+    /**
+     * 全量收集 Cookie：此前只取 www.douyin.com/ 一份，路径/子域名受限的
+     * 登录 Cookie（passport 等）会漏存，恢复后页面仍是未登录。现在合并
+     * 多个域名与路径下能取到的全部 Cookie（同名以靠后的为准）。
+     */
+    private static java.util.LinkedHashMap<String, String> collectCookies(String... urls) {
+        java.util.LinkedHashMap<String, String> map =
+                new java.util.LinkedHashMap<String, String>();
+        for (String u : urls) {
+            try {
+                String c = CookieManager.getInstance().getCookie(u);
+                map.putAll(parseCookiePairs(c));
+            } catch (Exception ignored) { }
+        }
+        return map;
+    }
+
+    private static java.util.LinkedHashMap<String, String> collectDouyinCookies() {
+        return collectCookies(
+                "https://douyin.com/",
+                "https://www.douyin.com/passport/",
+                "https://www.douyin.com/jingxuan",
+                "https://www.douyin.com/");
+    }
+
+    private static String joinCookiePairs(java.util.Map<String, String> map) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : map.entrySet()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    /** 真登录判定：session 与 uid/sid_tt 成套才算，避免匿名 sessionid 误报已登录。 */
+    private static boolean hasAuthCookies(java.util.Map<String, String> map) {
+        boolean session = valueLen(map, "sessionid_ss") > 8
+                || valueLen(map, "sessionid") > 8;
+        boolean uid = valueLen(map, "uid_tt") > 0
+                || valueLen(map, "uid_tt_ss") > 0
+                || valueLen(map, "sid_tt") > 8;
+        return session && uid;
+    }
+
+    private static int valueLen(java.util.Map<String, String> map, String name) {
+        String v = map.get(name);
+        return v == null ? 0 : v.length();
     }
 
     private static final int MAX_SCANNED = 100;
@@ -260,32 +357,68 @@ public class DouyinWeb {
     }
 
     /** 点「保存」时把当前抖音 Cookie 登录态存到手机本地。未登录返回 false。 */
-    public boolean saveLoginState() {
+    public boolean saveLoginState() { return saveLoginState(false); }
+
+    /**
+     * 保存登录态（持久修复）：全域名/多路径合并收集后同步 commit 落盘
+     * （此前只存 www 一份且 apply 异步，漏存/被杀进程都会丢）。
+     * force=true 用于页面已确认登录（头像在）但 Cookie 判定还没跟上时，
+     * 照样把全量 Cookie 存下，不让登录成功却没保存。
+     */
+    public boolean saveLoginState(boolean force) {
         CookieManager.getInstance().flush();
-        if (!isLoggedIn()) return false;
-        String cookie = CookieManager.getInstance().getCookie("https://www.douyin.com/");
-        if (cookie == null || cookie.length() == 0) return false;
-        loginPrefs().edit()
+        java.util.LinkedHashMap<String, String> map = collectDouyinCookies();
+        if (!force && !hasAuthCookies(map)) return false;
+        if (map.isEmpty()) return false;
+        java.util.LinkedHashMap<String, String> ies = collectCookies(
+                "https://www.iesdouyin.com/", "https://iesdouyin.com/");
+        String cookie = joinCookiePairs(map);
+        // 与已存快照相同就不重复写（onPageFinished 刷新快照时省 IO）
+        if (cookie.equals(loginPrefs().getString("cookie", ""))) return true;
+        return loginPrefs().edit()
                 .putString("cookie", cookie)
+                .putString("cookie_ies", joinCookiePairs(ies))
                 .putLong("savedAt", System.currentTimeMillis())
-                .apply();
-        return true;
+                .commit();
     }
 
-    /** App 启动时把保存的登录态恢复进 WebView Cookie 存储。 */
+    /**
+     * 把保存的登录态恢复进 WebView Cookie 存储（持久修复）：
+     * 此前只要 Cookie 存储里有 sessionid 就跳过恢复，残留的匿名/过期
+     * sessionid 会把真登录态挡在外面，显示已登录、打开却是未登录。
+     * 现在每次打开查看页/抓评论前都合并恢复：缺失的 Cookie 补齐；
+     * 当前登录 Cookie 不成套时，成套的已存登录 Cookie 覆盖残留值。
+     */
     private void restoreSavedCookies() {
         try {
-            if (isLoggedIn()) return;
             String saved = loginPrefs().getString("cookie", "");
-            if (saved == null || saved.length() == 0) return;
-            CookieManager cm = CookieManager.getInstance();
-            for (String pair : saved.split(";")) {
-                String kv = pair.trim();
-                if (kv.length() == 0 || kv.indexOf('=') < 0) continue;
-                cm.setCookie("https://www.douyin.com/",
-                        kv + "; Domain=.douyin.com; Path=/");
+            if (saved != null && saved.length() > 0) {
+                java.util.LinkedHashMap<String, String> savedMap = parseCookiePairs(saved);
+                java.util.LinkedHashMap<String, String> current = collectDouyinCookies();
+                boolean currentComplete = hasAuthCookies(current);
+                CookieManager cm = CookieManager.getInstance();
+                for (Map.Entry<String, String> e : savedMap.entrySet()) {
+                    String name = e.getKey();
+                    boolean missing = !current.containsKey(name)
+                            || current.get(name).length() == 0;
+                    boolean overwriteAuth = !currentComplete && isAuthCookieName(name);
+                    if (missing || overwriteAuth) {
+                        cm.setCookie("https://www.douyin.com/",
+                                name + "=" + e.getValue()
+                                        + "; Domain=.douyin.com; Path=/");
+                    }
+                }
             }
-            cm.flush();
+            String savedIes = loginPrefs().getString("cookie_ies", "");
+            if (savedIes != null && savedIes.length() > 0) {
+                CookieManager cm = CookieManager.getInstance();
+                for (Map.Entry<String, String> e : parseCookiePairs(savedIes).entrySet()) {
+                    cm.setCookie("https://www.iesdouyin.com/",
+                            e.getKey() + "=" + e.getValue()
+                                    + "; Domain=.iesdouyin.com; Path=/");
+                }
+            }
+            CookieManager.getInstance().flush();
         } catch (Exception ignored) { }
     }
 
@@ -316,19 +449,7 @@ public class DouyinWeb {
     // ---------- 登录状态（只回布尔，Cookie 值永不离开原生层） ----------
     public boolean isLoggedIn() {
         try {
-            String cookie = CookieManager.getInstance().getCookie("https://www.douyin.com/");
-            if (cookie == null) return false;
-            String[] names = {"sessionid_ss=", "sessionid=", "sid_tt="};
-            for (String name : names) {
-                int i = cookie.indexOf(name);
-                if (i >= 0) {
-                    String rest = cookie.substring(i + name.length());
-                    int end = rest.indexOf(';');
-                    String value = (end >= 0 ? rest.substring(0, end) : rest).trim();
-                    if (value.length() > 8) return true;
-                }
-            }
-            return false;
+            return hasAuthCookies(collectDouyinCookies());
         } catch (Exception e) {
             return false;
         }
@@ -480,6 +601,8 @@ public class DouyinWeb {
                         && !browserAddressBar.hasFocus()) {
                     browserAddressBar.setText(url);
                 }
+                // 已登录就刷新本地快照（Cookie 轮换后保存的仍是最新成套登录态）
+                if (isLoggedIn()) saveLoginState();
                 // 没登录时帮点一下页面上的「登录」按钮，省得用户找
                 if (!isLoggedIn()) {
                     view.evaluateJavascript(
@@ -492,6 +615,10 @@ public class DouyinWeb {
         });
         loginContainer.addView(loginWebView);
         root.addView(loginContainer);
+        // 持久修复：查看抖音打开前先把保存的登录态恢复进 Cookie 存储，
+        // 此前只在 App 启动和抓评论时恢复，查看页常是未登录界面。
+        restoreSavedCookies();
+        CookieManager.getInstance().flush();
         // 与二维码路线一致开精选页（用户浏览器电脑模式实测出码的页面）
         loginWebView.loadUrl("https://www.douyin.com/jingxuan");
     }
@@ -499,6 +626,7 @@ public class DouyinWeb {
     private void closeLogin(boolean checkDone) {
         CookieManager.getInstance().flush();
         boolean loggedIn = isLoggedIn();
+        if (loggedIn) saveLoginState();
         browserAddressBar = null;
         if (loginContainer != null) {
             root.removeView(loginContainer);
@@ -518,6 +646,8 @@ public class DouyinWeb {
 
     /** 二维码登录：网页隐藏后台自动点登录，只显示拾袋二维码卡片。 */
     public void openQrLogin() {
+        restoreSavedCookies();
+        CookieManager.getInstance().flush();
         if (qrLogin == null) qrLogin = new QrLogin(activity, root);
         // 简化路线（用户要求）：只开 jingxuan 页（桌面 UA），页面打开后
         // 只点一次右上角「登录」，静等弹窗二维码自己加载出来再提取显示；
@@ -529,7 +659,7 @@ public class DouyinWeb {
                 },
                 new QrLogin.Done() {
                     @Override public void onDone(boolean loggedIn) {
-                        if (loggedIn) saveLoginState();
+                        if (loggedIn) saveLoginState(true);
                         bridge.evalJs("window.__onDouyinLogin&&window.__onDouyinLogin("
                                 + loggedIn + ")");
                     }
@@ -726,6 +856,7 @@ public class DouyinWeb {
                     if (e.getKey() != null && e.getKey().equalsIgnoreCase("Set-Cookie")
                             && e.getValue() != null) {
                         for (String v : e.getValue()) {
+                            if (isAuthCookieDeletion(v)) continue;
                             CookieManager.getInstance().setCookie(url, v);
                         }
                     }

@@ -76,10 +76,17 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 4.2";
+const VERSION = "拾袋应用版 4.3";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "4.3",
+    items: [
+      "抖音登录态持久修复：实测平台登录显示已登录、点「查看抖音」却是未登录界面，解析和评论区也失败——登录态没真正保存完整。此前只存 www.douyin.com 一份 Cookie 且异步落盘，路径/子域名受限的登录 Cookie 会漏存；查看页打开前也没恢复保存的登录态；残留的匿名 sessionid 还会挡住恢复并误报已登录",
+      "现在保存时合并多个域名与路径的全量 Cookie 并同步落盘，页面确认登录也触发保存；打开查看抖音、二维码登录和抓评论前都先恢复合并登录态；拦截取页面时服务器下发的删除登录 Cookie 不再照单全收；已登录判定改为 session 与 uid 成套才算。修好后查看抖音应是已登录，评论区图片带登录态",
+    ],
+  },
   {
     version: "4.2",
     items: [
