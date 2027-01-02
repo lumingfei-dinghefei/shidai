@@ -28,7 +28,7 @@ import {
 } from "lucide-react";
 import Hls from "hls.js";
 import { api, fetchCommentImages, historyDedupeKey, type ApiResponse, type CommentImagesResult } from "./api";
-import { Android, clipboardText, copyViaBridge, douyinLoginState, douyinLogout, douyinOpenLogin, hasAndroid, weiboLoginState, weiboLogout, weiboOpenLogin } from "./bridge";
+import { Android, clipboardText, copyViaBridge, douyinLoginState, douyinLogout, douyinOpenLogin, douyinOpenQrLogin, hasAndroid, weiboLoginState, weiboLogout, weiboOpenLogin, weiboOpenQrLogin } from "./bridge";
 import { Toolbox } from "./Toolbox";
 import {
   downloadImagesAndMusic,
@@ -76,10 +76,16 @@ type SingleJob = {
   finished: { ok: boolean; elapsedMs: number; cancelled?: CancelKind } | null;
 };
 
-const VERSION = "拾袋应用版 2.4";
+const VERSION = "拾袋应用版 2.5";
 
 // 更新日志：按版本倒序，以后每次发版往数组最前面加一条
 const CHANGELOG: Array<{ version: string; items: string[] }> = [
+  {
+    version: "2.5",
+    items: [
+      "二维码登录：平台登录页抖音、微博可点「二维码登录」，二维码放大展示并可保存到相册，用对应 App 扫一扫从相册选图确认，切回拾袋自动检测登录成功；原网页登录保留",
+    ],
+  },
   {
     version: "2.4",
     items: [
@@ -4001,6 +4007,7 @@ function PlatformLoginPage(props: {
     desc: string,
     loggedIn: boolean | null,
     onLogin: () => Promise<void>,
+    onQrLogin: (() => Promise<void>) | null,
     onLogout: () => void,
     key: "douyin" | "weibo" | "bilibili",
   ) => (
@@ -4023,8 +4030,17 @@ function PlatformLoginPage(props: {
             onClick={() => void onLogin()}
             className="flex-1 rounded-full bg-[var(--ink)] px-4 py-3 font-extrabold text-white"
           >
-            {loggedIn ? `重新登录${name}` : `登录${name}`}
+            网页登录{name}
           </button>
+          {onQrLogin && (
+            <button
+              type="button"
+              onClick={() => void onQrLogin()}
+              className="flex-1 rounded-full border-2 border-[var(--ink)] bg-[var(--theme-soft)] px-4 py-3 font-extrabold"
+            >
+              二维码登录
+            </button>
+          )}
           {loggedIn && (
             <button
               type="button"
@@ -4072,6 +4088,12 @@ function PlatformLoginPage(props: {
           setConfirmLogout("");
           props.showToast(ok ? "抖音登录成功。" : "还没登录抖音。");
         },
+        async () => {
+          const ok = await douyinOpenQrLogin();
+          setDyLoggedIn(ok);
+          setConfirmLogout("");
+          props.showToast(ok ? "抖音二维码登录成功。" : "还没登录抖音。");
+        },
         () => {
           const still = douyinLogout();
           setDyLoggedIn(still);
@@ -4089,6 +4111,12 @@ function PlatformLoginPage(props: {
           setConfirmLogout("");
           props.showToast(ok ? "微博登录成功。" : "还没登录微博。");
         },
+        async () => {
+          const ok = await weiboOpenQrLogin();
+          setWbLoggedIn(ok);
+          setConfirmLogout("");
+          props.showToast(ok ? "微博二维码登录成功。" : "还没登录微博。");
+        },
         () => {
           const still = weiboLogout();
           setWbLoggedIn(still);
@@ -4101,6 +4129,7 @@ function PlatformLoginPage(props: {
         "公开接口直接拿评论区图片，不用登录。",
         null,
         async () => undefined,
+        null,
         () => undefined,
         "bilibili",
       )}

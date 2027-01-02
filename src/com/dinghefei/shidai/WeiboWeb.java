@@ -53,6 +53,7 @@ public class WeiboWeb {
 
     private LinearLayout loginContainer = null;
     private WebView loginWebView = null;
+    private QrLogin qrLogin = null;
     private volatile boolean fetching = false;
 
     public WeiboWeb(Activity activity, FrameLayout root, JsBridge bridge) {
@@ -169,8 +170,40 @@ public class WeiboWeb {
         bridge.evalJs("window.__onWeiboLogin&&window.__onWeiboLogin(" + loggedIn + ")");
     }
 
+    /** 二维码登录：桌面版 passport 扫码页放大，保存到相册用微博 App 扫。 */
+    public void openQrLogin() {
+        if (qrLogin == null) qrLogin = new QrLogin(activity, root);
+        String js = "(function(){"
+                + "function clickText(t){var els=document.querySelectorAll('button,a,div,span,li');"
+                + "for(var i=0;i<els.length;i++){if((els[i].textContent||'').trim()===t){els[i].click();return true;}}return false;}"
+                + "clickText('扫码登录');clickText('二维码登录');clickText('扫码');"
+                + "var cands=document.querySelectorAll('img,canvas');var best=null,bestScore=0;"
+                + "for(var j=0;j<cands.length;j++){var e=cands[j];var r=e.getBoundingClientRect();"
+                + "var cls=(e.className||'')+' '+(e.getAttribute('src')||'')+' '+(e.id||'');"
+                + "var score=0;if(/qr|qrcode/i.test(cls))score+=5;"
+                + "if(r.width>80&&r.width<420&&Math.abs(r.width-r.height)<r.width*0.25)score+=3;"
+                + "if(score>bestScore){bestScore=score;best=e;}}"
+                + "if(best&&bestScore>=3){best.scrollIntoView({block:'center'});"
+                + "best.style.transform='scale(2.2)';best.style.transformOrigin='center center';"
+                + "best.style.background='#fff';best.style.position='relative';best.style.zIndex='99999';"
+                + "return 'qr-zoomed';}return 'qr-not-found';})()";
+        qrLogin.open("微博",
+                "https://passport.weibo.com/sso/signin?entry=miniblog&source=miniblog",
+                js,
+                new QrLogin.Checker() {
+                    @Override public boolean isLoggedIn() { return WeiboWeb.this.isLoggedIn(); }
+                },
+                new QrLogin.Done() {
+                    @Override public void onDone(boolean loggedIn) {
+                        bridge.evalJs("window.__onWeiboLogin&&window.__onWeiboLogin("
+                                + loggedIn + ")");
+                    }
+                });
+    }
+
     /** 返回键先关登录层；返回 true 表示已处理。 */
     public boolean handleBack() {
+        if (qrLogin != null && qrLogin.handleBack()) return true;
         if (loginContainer != null) {
             closeLogin(false);
             return true;
@@ -386,6 +419,7 @@ public class WeiboWeb {
     }
 
     public void destroy() {
+        if (qrLogin != null) { qrLogin.destroy(); qrLogin = null; }
         if (loginWebView != null) {
             loginWebView.destroy();
             loginWebView = null;

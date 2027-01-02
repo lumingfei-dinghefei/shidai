@@ -852,6 +852,15 @@ public class JsBridge {
     }
 
     @JavascriptInterface
+    public void douyinOpenQrLogin() {
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (douyinWeb != null) douyinWeb.openQrLogin();
+            }
+        });
+    }
+
+    @JavascriptInterface
     public String douyinLogout() {
         if (douyinWeb != null) douyinWeb.logout();
         boolean loggedIn = douyinWeb != null && douyinWeb.isLoggedIn();
@@ -885,6 +894,15 @@ public class JsBridge {
         mainHandler.post(new Runnable() {
             @Override public void run() {
                 if (weiboWeb != null) weiboWeb.openLogin();
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public void weiboOpenQrLogin() {
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (weiboWeb != null) weiboWeb.openQrLogin();
             }
         });
     }

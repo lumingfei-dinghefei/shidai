@@ -231,6 +231,7 @@ export function isWifiNow(): boolean {
 type DouyinBridge = {
   douyinLoginState(): string;
   douyinOpenLogin(): void;
+  douyinOpenQrLogin(): void;
   douyinLogout(): string;
   douyinCommentImages(awemeId: string, kind: string, cbId: string): void;
 };
@@ -263,6 +264,20 @@ export function douyinOpenLogin(): Promise<boolean> {
     douyinLoginWaiter = resolve;
     try {
       b.douyinOpenLogin();
+    } catch {
+      douyinLoginWaiter = null;
+      resolve(false);
+    }
+  });
+}
+/** 打开抖音二维码登录（保存到相册用抖音扫一扫选图），自动检测登录后 resolve。 */
+export function douyinOpenQrLogin(): Promise<boolean> {
+  const b = douyinBridge();
+  if (!b || typeof b.douyinOpenQrLogin !== "function") return Promise.resolve(false);
+  return new Promise((resolve) => {
+    douyinLoginWaiter = resolve;
+    try {
+      b.douyinOpenQrLogin();
     } catch {
       douyinLoginWaiter = null;
       resolve(false);
@@ -320,6 +335,7 @@ export function douyinCommentImages(awemeId: string, kind: string): Promise<unkn
 type WeiboBridge = {
   weiboLoginState(): string;
   weiboOpenLogin(): void;
+  weiboOpenQrLogin(): void;
   weiboLogout(): string;
   weiboCommentImages(ref: string, cbId: string): void;
 };
@@ -352,6 +368,20 @@ export function weiboOpenLogin(): Promise<boolean> {
     weiboLoginWaiter = resolve;
     try {
       b.weiboOpenLogin();
+    } catch {
+      weiboLoginWaiter = null;
+      resolve(false);
+    }
+  });
+}
+/** 打开微博二维码登录（保存到相册用微博扫一扫选图），自动检测登录后 resolve。 */
+export function weiboOpenQrLogin(): Promise<boolean> {
+  const b = weiboBridge();
+  if (!b || typeof b.weiboOpenQrLogin !== "function") return Promise.resolve(false);
+  return new Promise((resolve) => {
+    weiboLoginWaiter = resolve;
+    try {
+      b.weiboOpenQrLogin();
     } catch {
       weiboLoginWaiter = null;
       resolve(false);

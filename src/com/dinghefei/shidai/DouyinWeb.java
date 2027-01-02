@@ -58,6 +58,7 @@ public class DouyinWeb {
 
     private LinearLayout loginContainer = null;
     private WebView loginWebView = null;
+    private QrLogin qrLogin = null;
 
     // 评论抓取会话状态（拦截回调在后台线程，访问需 synchronized(this)）
     private WebView hiddenWebView = null;
@@ -200,8 +201,38 @@ public class DouyinWeb {
         bridge.evalJs("window.__onDouyinLogin&&window.__onDouyinLogin(" + loggedIn + ")");
     }
 
+    /** 二维码登录：桌面版登录页扫码区放大，保存到相册用抖音 App 扫。 */
+    public void openQrLogin() {
+        if (qrLogin == null) qrLogin = new QrLogin(activity, root);
+        String js = "(function(){"
+                + "function clickText(t){var els=document.querySelectorAll('button,a,div,span,li');"
+                + "for(var i=0;i<els.length;i++){if((els[i].textContent||'').trim()===t){els[i].click();return true;}}return false;}"
+                + "clickText('登录');clickText('扫码登录');clickText('二维码登录');"
+                + "var cands=document.querySelectorAll('img,canvas');var best=null,bestScore=0;"
+                + "for(var j=0;j<cands.length;j++){var e=cands[j];var r=e.getBoundingClientRect();"
+                + "var cls=(e.className||'')+' '+(e.getAttribute('src')||'');"
+                + "var score=0;if(/qr|qrcode/i.test(cls))score+=5;"
+                + "if(r.width>80&&r.width<420&&Math.abs(r.width-r.height)<r.width*0.25)score+=3;"
+                + "if(score>bestScore){bestScore=score;best=e;}}"
+                + "if(best&&bestScore>=3){best.scrollIntoView({block:'center'});"
+                + "best.style.transform='scale(2.2)';best.style.transformOrigin='center center';"
+                + "best.style.background='#fff';best.style.position='relative';best.style.zIndex='99999';"
+                + "return 'qr-zoomed';}return 'qr-not-found';})()";
+        qrLogin.open("抖音", "https://www.douyin.com/", js,
+                new QrLogin.Checker() {
+                    @Override public boolean isLoggedIn() { return DouyinWeb.this.isLoggedIn(); }
+                },
+                new QrLogin.Done() {
+                    @Override public void onDone(boolean loggedIn) {
+                        bridge.evalJs("window.__onDouyinLogin&&window.__onDouyinLogin("
+                                + loggedIn + ")");
+                    }
+                });
+    }
+
     /** 返回键先关登录层；返回 true 表示已处理。 */
     public boolean handleBack() {
+        if (qrLogin != null && qrLogin.handleBack()) return true;
         if (loginContainer != null) {
             closeLogin(false);
             return true;
@@ -535,6 +566,7 @@ public class DouyinWeb {
     }
 
     public void destroy() {
+        if (qrLogin != null) { qrLogin.destroy(); qrLogin = null; }
         if (fetchTicker != null) mainHandler.removeCallbacks(fetchTicker);
         if (hiddenWebView != null) {
             root.removeView(hiddenWebView);
