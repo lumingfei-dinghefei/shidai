@@ -226,3 +226,92 @@ export function isWifiNow(): boolean {
     return false;
   }
 }
+
+/* ---------- 抖音登录与评论区图片（原生 WebView，登录态只存手机本地） ---------- */
+type DouyinBridge = {
+  douyinLoginState(): string;
+  douyinOpenLogin(): void;
+  douyinLogout(): string;
+  douyinCommentImages(awemeId: string, kind: string, cbId: string): void;
+};
+function douyinBridge(): DouyinBridge | null {
+  const a = Android as unknown as Partial<DouyinBridge> | null;
+  return a && typeof a.douyinCommentImages === "function" ? (a as DouyinBridge) : null;
+}
+export function douyinLoginState(): boolean {
+  const b = douyinBridge();
+  if (!b) return false;
+  try {
+    return !!JSON.parse(b.douyinLoginState()).loggedIn;
+  } catch {
+    return false;
+  }
+}
+let douyinLoginWaiter: ((loggedIn: boolean) => void) | null = null;
+(window as unknown as { __onDouyinLogin?: (loggedIn: boolean) => void }).__onDouyinLogin = (
+  loggedIn,
+) => {
+  const w = douyinLoginWaiter;
+  douyinLoginWaiter = null;
+  w?.(!!loggedIn);
+};
+/** 打开应用内抖音登录页，用户点「登录好了/关闭」后 resolve 是否已登录。 */
+export function douyinOpenLogin(): Promise<boolean> {
+  const b = douyinBridge();
+  if (!b) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    douyinLoginWaiter = resolve;
+    try {
+      b.douyinOpenLogin();
+    } catch {
+      douyinLoginWaiter = null;
+      resolve(false);
+    }
+  });
+}
+export function douyinLogout(): boolean {
+  const b = douyinBridge();
+  if (!b) return false;
+  try {
+    return !!JSON.parse(b.douyinLogout()).loggedIn;
+  } catch {
+    return false;
+  }
+}
+const douyinCommentWaiters = new Map<string, (v: unknown) => void>();
+let douyinSeq = 0;
+(window as unknown as {
+  __onDouyinComments?: (cbId: string, raw: string) => void;
+}).__onDouyinComments = (cbId, raw) => {
+  const resolve = douyinCommentWaiters.get(cbId);
+  if (!resolve) return;
+  douyinCommentWaiters.delete(cbId);
+  try {
+    resolve(JSON.parse(raw));
+  } catch (e) {
+    resolve({ error: String(e), images: [], scanned: 0, total: -1, note: "" });
+  }
+};
+export function douyinCommentImages(awemeId: string, kind: string): Promise<unknown> {
+  const b = douyinBridge();
+  if (!b) return Promise.resolve({ error: "不在应用内，拿不到抖音评论图片", images: [] });
+  return new Promise((resolve) => {
+    const cbId = `dy${++douyinSeq}_${Date.now()}`;
+    const timer = setTimeout(() => {
+      if (douyinCommentWaiters.delete(cbId)) {
+        resolve({ error: "扫抖音评论超时了，再试一次", images: [], scanned: 0, total: -1, note: "" });
+      }
+    }, 45_000);
+    douyinCommentWaiters.set(cbId, (v) => {
+      clearTimeout(timer);
+      resolve(v);
+    });
+    try {
+      b.douyinCommentImages(awemeId, kind, cbId);
+    } catch (e) {
+      clearTimeout(timer);
+      douyinCommentWaiters.delete(cbId);
+      resolve({ error: String(e), images: [], scanned: 0, total: -1, note: "" });
+    }
+  });
+}

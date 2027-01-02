@@ -1,0 +1,551 @@
+package com.dinghefei.shidai;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.webkit.CookieManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebSettings;
+import android.webkit.WebStorage;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 抖音评论区图片（用户自愿登录方案）：
+ * - 登录：应用内 WebView 打开 douyin.com，用户自己登录；登录态只存在本机
+ *   WebView 的 Cookie 存储里，不上传、不回传给 JS 层（JS 只拿到「是否已登录」）。
+ * - 取评论图：用户主动点时，后台隐藏 WebView 打开作品页，让页面自己的 JS
+ *   签名请求评论接口，拦截 /aweme/v1/web/comment/list 响应提取
+ *   image_list / sticker。一次只扫一条作品、约 100 条评论，超时即停。
+ * - 退出：清掉抖音域名 Cookie 与站点存储。
+ */
+public class DouyinWeb {
+    private static final String DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/120.0.6099.230 Safari/537.36";
+    private static final int MAX_SCANNED = 100;
+    private static final long FETCH_TIMEOUT_MS = 30000;
+    private static final long QUIET_FINISH_MS = 7000;
+
+    private final Activity activity;
+    private final FrameLayout root;
+    private final JsBridge bridge;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private LinearLayout loginContainer = null;
+    private WebView loginWebView = null;
+
+    // 评论抓取会话状态（拦截回调在后台线程，访问需 synchronized(this)）
+    private WebView hiddenWebView = null;
+    private String fetchCbId = null;
+    private long fetchStartedAt = 0;
+    private long lastResponseAt = 0;
+    private boolean gotResponse = false;
+    private boolean hasMore = true;
+    private int scanned = 0;
+    private int total = -1;
+    private String fetchError = "";
+    private final JSONArray fetchImages = new JSONArray();
+    private final Set<String> seenCids = new HashSet<String>();
+    private final Set<String> seenUrls = new HashSet<String>();
+    private Runnable fetchTicker = null;
+
+    public DouyinWeb(Activity activity, FrameLayout root, JsBridge bridge) {
+        this.activity = activity;
+        this.root = root;
+        this.bridge = bridge;
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+    }
+
+    private int dp(int v) {
+        return (int) (v * activity.getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private WebView makeWebView() {
+        WebView wv = new WebView(activity);
+        WebSettings s = wv.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setMediaPlaybackRequiresUserGesture(true);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setUserAgentString(DESKTOP_UA);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+        return wv;
+    }
+
+    // ---------- 登录状态（只回布尔，Cookie 值永不离开原生层） ----------
+    public boolean isLoggedIn() {
+        try {
+            String cookie = CookieManager.getInstance().getCookie("https://www.douyin.com/");
+            if (cookie == null) return false;
+            String[] names = {"sessionid_ss=", "sessionid=", "sid_tt="};
+            for (String name : names) {
+                int i = cookie.indexOf(name);
+                if (i >= 0) {
+                    String rest = cookie.substring(i + name.length());
+                    int end = rest.indexOf(';');
+                    String value = (end >= 0 ? rest.substring(0, end) : rest).trim();
+                    if (value.length() > 8) return true;
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ---------- 登录覆盖层 ----------
+    public void openLogin() {
+        if (loginContainer != null) return;
+        loginContainer = new LinearLayout(activity);
+        loginContainer.setOrientation(LinearLayout.VERTICAL);
+        loginContainer.setBackgroundColor(Color.WHITE);
+        loginContainer.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout bar = new LinearLayout(activity);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(14), dp(10), dp(10), dp(10));
+        bar.setBackgroundColor(Color.rgb(244, 248, 253));
+
+        TextView title = new TextView(activity);
+        title.setText("抖音登录 · 登录态只存在这台手机");
+        title.setTextSize(15);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(Color.rgb(22, 35, 60));
+        bar.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button close = new Button(activity);
+        close.setText("关闭");
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeLogin(false); }
+        });
+        bar.addView(close);
+
+        Button done = new Button(activity);
+        done.setText("登录好了");
+        done.setTypeface(Typeface.DEFAULT_BOLD);
+        done.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeLogin(true); }
+        });
+        bar.addView(done);
+        loginContainer.addView(bar);
+
+        loginWebView = makeWebView();
+        loginWebView.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        loginWebView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                CookieManager.getInstance().flush();
+                // 没登录时帮点一下页面上的「登录」按钮，省得用户找
+                if (!isLoggedIn()) {
+                    view.evaluateJavascript(
+                            "(function(){var els=document.querySelectorAll('button,a,div,span');" +
+                            "for(var i=0;i<els.length;i++){var t=(els[i].textContent||'').trim();" +
+                            "if(t==='登录'){els[i].click();return true;}}return false;})()",
+                            null);
+                }
+            }
+        });
+        loginContainer.addView(loginWebView);
+        root.addView(loginContainer);
+        loginWebView.loadUrl("https://www.douyin.com/");
+    }
+
+    private void closeLogin(boolean checkDone) {
+        CookieManager.getInstance().flush();
+        boolean loggedIn = isLoggedIn();
+        if (loginContainer != null) {
+            root.removeView(loginContainer);
+            loginContainer = null;
+        }
+        if (loginWebView != null) {
+            loginWebView.destroy();
+            loginWebView = null;
+        }
+        if (checkDone) {
+            Toast.makeText(activity,
+                    loggedIn ? "抖音登录成功，可以拿评论区图片了" : "还没检测到登录，登录后再点「登录好了」",
+                    Toast.LENGTH_SHORT).show();
+        }
+        bridge.evalJs("window.__onDouyinLogin&&window.__onDouyinLogin(" + loggedIn + ")");
+    }
+
+    /** 返回键先关登录层；返回 true 表示已处理。 */
+    public boolean handleBack() {
+        if (loginContainer != null) {
+            closeLogin(false);
+            return true;
+        }
+        return false;
+    }
+
+    // ---------- 退出登录：清抖音 Cookie 与站点存储 ----------
+    public void logout() {
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            String[] domains = {".douyin.com", "www.douyin.com", "douyin.com",
+                    ".iesdouyin.com", "www.iesdouyin.com"};
+            String[] names = {"sessionid", "sessionid_ss", "sid_tt", "sid_guard",
+                    "uid_tt", "uid_tt_ss", "passport_csrf_token",
+                    "passport_csrf_token_default", "s_v_web_id", "ttwid", "msToken",
+                    "verifyFp", "fp", "UIFID", "UIFID_TEMP", "biz_trace_id",
+                    "store-region", "store-region-src", "is_staff_user",
+                    "has_biz_token", "odin_tt", "passport_auth_status",
+                    "passport_auth_status_ss", "sid_ucp_v1", "ssid_ucp_v1"};
+            for (String d : domains) {
+                for (String n : names) {
+                    cm.setCookie("https://www.douyin.com/",
+                            n + "=; Domain=" + d + "; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+                }
+            }
+            cm.flush();
+            WebStorage.getInstance().deleteOrigin("https://www.douyin.com");
+            WebStorage.getInstance().deleteOrigin("https://www.iesdouyin.com");
+        } catch (Exception ignored) { }
+    }
+
+    // ---------- 评论区图片抓取 ----------
+    public synchronized void fetchCommentImages(String awemeId, String kind, String cbId) {
+        if (fetchCbId != null) {
+            replyFetch(cbId, errorJson("上一条评论还在扫，等它结束再试"));
+            return;
+        }
+        if (awemeId == null || !awemeId.matches("\\d{6,}")) {
+            replyFetch(cbId, errorJson("没识别到抖音作品 ID，重新解析这条再试"));
+            return;
+        }
+        if (!isLoggedIn()) {
+            JSONObject o = errorJson("抖音评论图片需要先在拾袋里登录抖音");
+            try { o.put("needLogin", true); } catch (Exception ignored) { }
+            replyFetch(cbId, o);
+            return;
+        }
+        fetchCbId = cbId;
+        fetchStartedAt = System.currentTimeMillis();
+        lastResponseAt = 0;
+        gotResponse = false;
+        hasMore = true;
+        scanned = 0;
+        total = -1;
+        fetchError = "";
+        seenCids.clear();
+        seenUrls.clear();
+        while (fetchImages.length() > 0) fetchImages.remove(0);
+
+        hiddenWebView = makeWebView();
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(2), dp(2),
+                Gravity.BOTTOM | Gravity.END);
+        hiddenWebView.setLayoutParams(lp);
+        hiddenWebView.setAlpha(0.01f);
+        hiddenWebView.setWebViewClient(new WebViewClient() {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view,
+                                                              WebResourceRequest request) {
+                String url = request.getUrl().toString();
+                if (url.contains("/aweme/v1/web/comment/list")) {
+                    return interceptCommentRequest(url, request.getRequestHeaders());
+                }
+                return null;
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                scrollComments(view);
+            }
+        });
+        root.addView(hiddenWebView);
+        String pageKind = "note".equals(kind) ? "note" : "video";
+        hiddenWebView.loadUrl("https://www.douyin.com/" + pageKind + "/" + awemeId);
+
+        fetchTicker = new Runnable() {
+            @Override public void run() {
+                synchronized (DouyinWeb.this) {
+                    if (fetchCbId == null) return;
+                    long now = System.currentTimeMillis();
+                    boolean done = scanned >= MAX_SCANNED
+                            || (gotResponse && !hasMore)
+                            || (gotResponse && now - lastResponseAt > QUIET_FINISH_MS)
+                            || now - fetchStartedAt > FETCH_TIMEOUT_MS;
+                    if (done) {
+                        finishFetch();
+                        return;
+                    }
+                }
+                if (hiddenWebView != null) scrollComments(hiddenWebView);
+                mainHandler.postDelayed(this, 1200);
+            }
+        };
+        mainHandler.postDelayed(fetchTicker, 1200);
+    }
+
+    private void scrollComments(WebView view) {
+        view.evaluateJavascript(
+                "(function(){" +
+                "var sels=['[data-e2e=\"comment-list\"]','[class*=\"comment-mainContent\"]'," +
+                "'[class*=\"CommentList\"]','[class*=\"commentList\"]'];" +
+                "for(var s=0;s<sels.length;s++){var els=document.querySelectorAll(sels[s]);" +
+                "for(var i=0;i<els.length;i++){els[i].scrollTop=els[i].scrollHeight;}}" +
+                "window.scrollTo(0,document.documentElement.scrollHeight);" +
+                "var all=document.querySelectorAll('div');" +
+                "for(var j=0;j<all.length;j++){var e=all[j];" +
+                "if(e.scrollHeight>e.clientHeight+200&&e.clientHeight>200){" +
+                "e.scrollTop=e.scrollHeight;}}" +
+                "return true;})()",
+                null);
+    }
+
+    /** 后台线程：用页面自己的签名 URL + 本机 Cookie 取评论响应，解析后原样回给页面。 */
+    private WebResourceResponse interceptCommentRequest(String url,
+                                                        Map<String, String> reqHeaders) {
+        try {
+            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(15000);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", DESKTOP_UA);
+            conn.setRequestProperty("Referer", "https://www.douyin.com/");
+            conn.setRequestProperty("Accept", "application/json, text/plain, */*");
+            if (reqHeaders != null) {
+                for (Map.Entry<String, String> e : reqHeaders.entrySet()) {
+                    String k = e.getKey();
+                    if (k == null) continue;
+                    String lk = k.toLowerCase();
+                    if (lk.equals("host") || lk.equals("content-length")
+                            || lk.equals("accept-encoding")) continue;
+                    conn.setRequestProperty(k, e.getValue());
+                }
+            }
+            String cookie = CookieManager.getInstance().getCookie(url);
+            if (cookie != null && cookie.length() > 0) {
+                conn.setRequestProperty("Cookie", cookie);
+            }
+            int status = conn.getResponseCode();
+            InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            byte[] body = readAll(in);
+            if (in != null) in.close();
+            String contentType = conn.getContentType();
+            conn.disconnect();
+            if (status >= 200 && status < 300 && body.length > 0) {
+                collectComments(new String(body, "UTF-8"));
+            }
+            Map<String, String> respHeaders = new HashMap<String, String>();
+            respHeaders.put("Access-Control-Allow-Origin", "https://www.douyin.com");
+            respHeaders.put("Access-Control-Allow-Credentials", "true");
+            return new WebResourceResponse(
+                    contentType != null && contentType.contains("json")
+                            ? "application/json" : "text/plain",
+                    "UTF-8",
+                    status >= 100 && status < 600 ? status : 200,
+                    status >= 200 && status < 300 ? "OK" : "Error",
+                    respHeaders,
+                    new ByteArrayInputStream(body));
+        } catch (Exception e) {
+            synchronized (this) {
+                if (fetchError.length() == 0) fetchError = "评论请求失败：" + e.getMessage();
+            }
+            return null; // 放行让页面自己请求，不因拦截失败拖垮页面
+        }
+    }
+
+    private byte[] readAll(InputStream in) throws Exception {
+        if (in == null) return new byte[0];
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            bos.write(buf, 0, n);
+            if (bos.size() > 4 * 1024 * 1024) break;
+        }
+        return bos.toByteArray();
+    }
+
+    private synchronized void collectComments(String json) {
+        try {
+            JSONObject rootJson = new JSONObject(json);
+            int statusCode = rootJson.optInt("status_code", 0);
+            if (statusCode != 0) {
+                String msg = rootJson.optString("status_msg", "");
+                if (fetchError.length() == 0) {
+                    fetchError = "抖音评论接口：" + (msg.length() > 0 ? msg : ("status_code " + statusCode));
+                }
+                gotResponse = true;
+                lastResponseAt = System.currentTimeMillis();
+                hasMore = false;
+                return;
+            }
+            if (rootJson.has("total")) total = rootJson.optInt("total", total);
+            hasMore = rootJson.optInt("has_more", 0) == 1;
+            JSONArray comments = rootJson.optJSONArray("comments");
+            gotResponse = true;
+            lastResponseAt = System.currentTimeMillis();
+            if (comments == null) return;
+            for (int i = 0; i < comments.length(); i++) {
+                JSONObject c = comments.optJSONObject(i);
+                if (c == null) continue;
+                String cid = c.optString("cid", "");
+                if (cid.length() > 0) {
+                    if (seenCids.contains(cid)) continue;
+                    seenCids.add(cid);
+                }
+                if (scanned < MAX_SCANNED) scanned++;
+                String author = "";
+                JSONObject user = c.optJSONObject("user");
+                if (user != null) author = user.optString("nickname", "");
+                String text = c.optString("text", "");
+                if (text.length() > 80) text = text.substring(0, 80);
+                int likes = c.optInt("digg_count", 0);
+
+                JSONArray imageList = c.optJSONArray("image_list");
+                if (imageList != null) {
+                    for (int j = 0; j < imageList.length(); j++) {
+                        JSONObject im = imageList.optJSONObject(j);
+                        if (im == null) continue;
+                        String u = firstUrlOf(im.optJSONObject("origin_url"));
+                        if (u.length() == 0) u = firstUrlOf(im.optJSONObject("download_url"));
+                        if (u.length() == 0) u = firstUrlOf(im.optJSONObject("medium_url"));
+                        if (u.length() == 0) u = firstUrlOf(im.optJSONObject("crop_url"));
+                        if (u.length() == 0) u = firstUrlOf(im.optJSONObject("thumb_url"));
+                        addImage(u, author, text, likes);
+                    }
+                }
+                JSONObject sticker = c.optJSONObject("sticker");
+                if (sticker != null) {
+                    String u = firstUrlOf(sticker.optJSONObject("static_url"));
+                    if (u.length() == 0) u = firstUrlOf(sticker.optJSONObject("animate_url"));
+                    addImage(u, author, text.length() > 0 ? text : "[表情包]", likes);
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private String firstUrlOf(JSONObject holder) {
+        if (holder == null) return "";
+        JSONArray list = holder.optJSONArray("url_list");
+        if (list == null || list.length() == 0) return "";
+        String u = list.optString(0, "");
+        if (u.startsWith("//")) u = "https:" + u;
+        if (u.startsWith("http://")) u = "https://" + u.substring(7);
+        return u;
+    }
+
+    private void addImage(String url, String author, String text, int likes) {
+        if (url == null || url.length() == 0 || seenUrls.contains(url)) return;
+        seenUrls.add(url);
+        try {
+            JSONObject o = new JSONObject();
+            o.put("url", url);
+            o.put("author", author);
+            o.put("text", text);
+            o.put("likes", likes);
+            fetchImages.put(o);
+        } catch (Exception ignored) { }
+    }
+
+    private JSONObject errorJson(String message) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("platform", "抖音");
+            o.put("images", new JSONArray());
+            o.put("scanned", 0);
+            o.put("total", -1);
+            o.put("note", "");
+            o.put("error", message);
+        } catch (Exception ignored) { }
+        return o;
+    }
+
+    private void replyFetch(String cbId, JSONObject payload) {
+        bridge.evalJs("window.__onDouyinComments&&window.__onDouyinComments("
+                + JSONObject.quote(cbId) + "," + JSONObject.quote(payload.toString()) + ")");
+    }
+
+    private synchronized void finishFetch() {
+        String cbId = fetchCbId;
+        fetchCbId = null;
+        if (fetchTicker != null) {
+            mainHandler.removeCallbacks(fetchTicker);
+            fetchTicker = null;
+        }
+        if (hiddenWebView != null) {
+            final WebView wv = hiddenWebView;
+            hiddenWebView = null;
+            mainHandler.post(new Runnable() {
+                @Override public void run() {
+                    root.removeView(wv);
+                    wv.destroy();
+                }
+            });
+        }
+        if (cbId == null) return;
+        JSONObject o = new JSONObject();
+        try {
+            o.put("platform", "抖音");
+            o.put("images", fetchImages);
+            o.put("scanned", scanned);
+            o.put("total", total);
+            String note = "";
+            if (!gotResponse) {
+                o.put("error", "没截到抖音评论请求：页面可能要求验证，或结构变了。"
+                        + "先在设置里打开抖音登录页确认能正常看评论，再回来重试。");
+                o.put("needLogin", !isLoggedIn());
+            } else if (fetchError.length() > 0 && fetchImages.length() == 0 && scanned == 0) {
+                o.put("error", fetchError + "。登录可能过期，去设置里重新登录抖音再试。");
+                o.put("needLogin", true);
+            } else {
+                if (hasMore && scanned >= MAX_SCANNED && total > scanned) {
+                    note = "只扫了热门评论前 " + scanned + " 条（共 " + total + " 条）";
+                } else if (fetchError.length() > 0) {
+                    note = fetchError;
+                }
+                o.put("error", "");
+            }
+            o.put("note", note);
+        } catch (Exception ignored) { }
+        replyFetch(cbId, o);
+    }
+
+    public void destroy() {
+        if (fetchTicker != null) mainHandler.removeCallbacks(fetchTicker);
+        if (hiddenWebView != null) {
+            root.removeView(hiddenWebView);
+            hiddenWebView.destroy();
+            hiddenWebView = null;
+        }
+        if (loginWebView != null) {
+            loginWebView.destroy();
+            loginWebView = null;
+        }
+        loginContainer = null;
+        fetchCbId = null;
+    }
+}

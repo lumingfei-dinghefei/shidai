@@ -67,6 +67,9 @@ public class JsBridge {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService pool = Executors.newFixedThreadPool(6);
     private volatile String pendingShareText = null;
+    private DouyinWeb douyinWeb = null;
+
+    void setDouyinWeb(DouyinWeb douyinWeb) { this.douyinWeb = douyinWeb; }
 
     public JsBridge(Activity activity, WebView webView) {
         this.activity = activity;
@@ -827,6 +830,44 @@ public class JsBridge {
     public void exitApp() {
         mainHandler.post(new Runnable() {
             @Override public void run() { activity.finish(); }
+        });
+    }
+
+    // ---------- 抖音登录与评论区图片（登录态只存本机，JS 只拿布尔/图片列表） ----------
+    @JavascriptInterface
+    public String douyinLoginState() {
+        boolean loggedIn = douyinWeb != null && douyinWeb.isLoggedIn();
+        return "{\"loggedIn\":" + loggedIn + "}";
+    }
+
+    @JavascriptInterface
+    public void douyinOpenLogin() {
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (douyinWeb != null) douyinWeb.openLogin();
+            }
+        });
+    }
+
+    @JavascriptInterface
+    public String douyinLogout() {
+        if (douyinWeb != null) douyinWeb.logout();
+        boolean loggedIn = douyinWeb != null && douyinWeb.isLoggedIn();
+        return "{\"loggedIn\":" + loggedIn + "}";
+    }
+
+    @JavascriptInterface
+    public void douyinCommentImages(final String awemeId, final String kind, final String cbId) {
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                if (douyinWeb != null) {
+                    douyinWeb.fetchCommentImages(awemeId, kind, cbId);
+                } else {
+                    evalJs("window.__onDouyinComments&&window.__onDouyinComments("
+                            + JSONObject.quote(cbId)
+                            + ",\"{\\\"error\\\":\\\"抖音模块没加载上，重启应用再试\\\"}\")");
+                }
+            }
         });
     }
 

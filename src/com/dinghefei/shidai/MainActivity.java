@@ -29,7 +29,9 @@ import org.json.JSONObject;
 public class MainActivity extends Activity {
     private static final int REQ_FILE_CHOOSER = 4102;
     private WebView webView;
+    private FrameLayout rootLayout;
     private JsBridge bridge;
+    private DouyinWeb douyinWeb;
     private boolean pageReady = false;
     private ValueCallback<Uri[]> fileChooserCallback = null;
 
@@ -58,6 +60,10 @@ public class MainActivity extends Activity {
 
         bridge = new JsBridge(this, webView);
         webView.addJavascriptInterface(bridge, "Android");
+        rootLayout = new FrameLayout(this);
+        rootLayout.addView(webView);
+        douyinWeb = new DouyinWeb(this, rootLayout, bridge);
+        bridge.setDouyinWeb(douyinWeb);
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -109,7 +115,7 @@ public class MainActivity extends Activity {
     }
 
     private void showMain() {
-        setContentView(webView);
+        setContentView(rootLayout);
         webView.loadUrl("file:///android_asset/index.html");
     }
 
@@ -296,6 +302,7 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (douyinWeb != null && douyinWeb.handleBack()) return;
         webView.evaluateJavascript(
                 "(window.__onBack&&window.__onBack())?true:false",
                 new ValueCallback<String>() {
@@ -309,6 +316,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (douyinWeb != null) douyinWeb.destroy();
         if (webView != null) {
             webView.destroy();
         }

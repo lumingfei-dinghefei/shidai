@@ -5,6 +5,8 @@
  *
  * 规矩：
  * - 只抓公开页面 / 公开接口，不带账号 Cookie，不绕会员 / DRM / 付费墙。
+ *   （例外：抖音评论区图片走原生 WebView，用户自愿在应用内登录，登录态只存手机本地，
+ *   不经过本文件；B站/微博评论图仍是公开接口匿名获取。）
  * - 先分类（视频 / 图集+背景音乐 / 音频）再提取；封面+音频当图集，绝不把音频当视频直链。
  * - 每条直链都用 ctx.http.head 探活，确认 content-type 是媒体才保留；403 / HTML 剔除并写进 note。
  * - 被登录墙 / 地区 / 风控拦时 throw new Error('被平台拦截：具体原因')，界面如实显示。
@@ -440,7 +442,7 @@
 
   function douyinBuild(ctx, aweme, kindHint) {
     var result = mkResult('抖音', ctx.url);
-    if (aweme.aweme_id) result.workId = 'douyin:' + aweme.aweme_id;
+    if (aweme.aweme_id) { result.workId = 'douyin:' + aweme.aweme_id; result.commentRef = String(aweme.aweme_id); }
     result.desc = aweme.desc || '';
     result.title = result.desc.split('\n')[0].slice(0, 80) || '抖音作品';
     result.author = (aweme.author && aweme.author.nickname) || '';
@@ -893,6 +895,7 @@
 
   function biliBuild(ctx, data, idParam, finalUrl) {
     var result = mkResult('B站', ctx.url);
+    if (data.aid) result.commentRef = String(data.aid);
     result.title = data.title || 'B站视频';
     result.desc = data.desc || '';
     result.author = (data.owner && data.owner.name) || '';
@@ -1085,6 +1088,7 @@
 
   function weiboBuild(ctx, status) {
     var result = mkResult('微博', ctx.url);
+    result.commentRef = String(status.mid || status.idstr || status.id || '');
     var mediaStatus = status;
     // 转发帖本身没媒体时，用原帖媒体并注明
     function hasMedia(s) {
@@ -1511,7 +1515,206 @@
     });
   }
 
+
+  /* ================= 评论区图片（B站 / 微博公开接口） =================
+   * 只在用户主动点「评论区图片」时调用；只扫热门评论、上限约 100 条，
+   * 分页之间留间隔压频率。抖音评论图不在这里（需登录态，走原生 WebView 拦截）。
+   * 返回 { platform, images:[{url,author,text,likes}], scanned, total, headers, note }。 */
+  function sleepMs(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+
+  function probeCommentImages(ctx, images, headers) {
+    if (!images.length) return Promise.resolve({ images: images, note: '' });
+    var idx = {};
+    if (images.length <= 12) images.forEach(function (_, i) { idx[i] = 1; });
+    else [0, 1, 2, 3, images.length - 1].forEach(function (i) { idx[i] = 1; });
+    var removed = 0;
+    var jobs = images.map(function (im, i) {
+      if (!idx[i]) return Promise.resolve(im);
+      return probe(ctx, im.url, headers, 'image').then(function (p) {
+        if (p.ok) { if (p.finalUrl) im.url = p.finalUrl; return im; }
+        if (!p.status) return im; // 网络层没响应不武断删，下载时直连重试
+        removed++;
+        return null;
+      });
+    });
+    return Promise.all(jobs).then(function (kept) {
+      kept = kept.filter(Boolean);
+      // 抽探全军覆没多半是当前网络被 CDN 拦，保留直链让手机下载时重试，不假装没图
+      if (!kept.length && removed) {
+        return { images: images, note: '评论图片直链探活未通过，下载时会直连重试，手机国内网络可能可用' };
+      }
+      return { images: kept, note: removed ? removed + ' 张评论图片直链已失效，已剔除' : '' };
+    });
+  }
+
+  function biliAid(ctx, info) {
+    if (info.commentRef && /^\d+$/.test(String(info.commentRef))) {
+      return Promise.resolve(String(info.commentRef));
+    }
+    var url = String(info.sourceUrl || '');
+    var av = url.match(/\/video\/av(\d+)/i) || url.match(/[?&]aid=(\d+)/);
+    if (av) return Promise.resolve(av[1]);
+    var bv = url.match(/BV[0-9A-Za-z]{10}/);
+    if (!bv) return Promise.resolve('');
+    return biliJson(ctx, 'https://api.bilibili.com/x/web-interface/view?bvid=' + bv[0]).then(function (view) {
+      if (view.code === 0 && view.data && view.data.aid) return String(view.data.aid);
+      return get(ctx, 'https://www.bilibili.com/video/' + bv[0] + '/', BILI_HEADERS).then(function (page) {
+        var m = String(page.body || '').match(/"videoData"\s*:\s*\{[^}]*?"aid"\s*:\s*(\d+)/) ||
+          String(page.body || '').match(/"aid"\s*:\s*([1-9]\d{4,})/);
+        return m ? m[1] : '';
+      });
+    }).catch(function () { return ''; });
+  }
+
+  function biliCommentImages(ctx, info) {
+    return biliAid(ctx, info).then(function (aid) {
+      if (!aid) throw blocked('没识别到 B站视频 aid，重新解析这条再试评论区图片');
+      var images = [], seen = {}, scanned = 0, total = null;
+      function collect(reply) {
+        if (!reply || scanned >= 100) return;
+        scanned++;
+        var pics = (reply.content && reply.content.pictures) || [];
+        pics.forEach(function (pic) {
+          var u = httpsify(pic.img_src || '');
+          if (!u || seen[u]) return;
+          seen[u] = 1;
+          images.push({
+            url: u,
+            author: (reply.member && reply.member.uname) || '',
+            text: stripHtml((reply.content && reply.content.message) || '').slice(0, 80),
+            likes: parseCount(reply.like)
+          });
+        });
+        (reply.replies || []).forEach(collect);
+      }
+      function page(offset, pageNo) {
+        if (scanned >= 100 || pageNo > 6) return Promise.resolve();
+        var u = 'https://api.bilibili.com/x/v2/reply/main?type=1&oid=' + aid + '&mode=3&ps=20';
+        if (offset) u += '&pagination_str=' + encodeURIComponent(JSON.stringify({ offset: offset }));
+        return biliJson(ctx, u).then(function (j) {
+          if (j.code !== 0 || !j.data) {
+            if (pageNo === 1) throw blocked('B站评论接口：' + (j.message || ('code ' + j.code)) + OVERSEAS);
+            return null;
+          }
+          var cursor = j.data.cursor || {};
+          if (total == null && cursor.all_count != null) total = parseCount(cursor.all_count);
+          var replies = j.data.replies || [];
+          replies.forEach(collect);
+          var next = cursor.pagination_reply && cursor.pagination_reply.next_offset;
+          if (!replies.length || !next || cursor.is_end) return null;
+          return sleepMs(350).then(function () { return page(next, pageNo + 1); });
+        });
+      }
+      return page('', 1).then(function () {
+        return probeCommentImages(ctx, images, BILI_HEADERS);
+      }).then(function (got) {
+        return {
+          platform: 'B站', images: got.images, scanned: scanned, total: total,
+          headers: BILI_HEADERS, note: got.note
+        };
+      });
+    });
+  }
+
+  function weiboCommentImages(ctx, info) {
+    var ref = String(info.commentRef || '');
+    if (!ref) {
+      var idm = weiboIdFromUrl(String(info.sourceUrl || ''));
+      ref = idm || '';
+    }
+    if (!ref) return Promise.reject(blocked('没识别到微博帖子 ID，重新解析这条再试评论区图片'));
+    return weiboVisitorCookie(ctx).then(function (cookie) {
+      var headers = { 'User-Agent': UA_MOBILE, Referer: 'https://m.weibo.cn/' };
+      if (cookie) headers.Cookie = cookie;
+      function resolveMid(mid) {
+        if (/^\d+$/.test(mid)) return Promise.resolve(mid);
+        // 链接里是 bid 时先换数字 mid，评论接口认 mid
+        return get(ctx, 'https://m.weibo.cn/statuses/show?id=' + encodeURIComponent(mid), headers)
+          .then(function (r) {
+            var j = tryParseJson(r.body);
+            var d = j && j.ok === 1 && j.data;
+            return d ? String(d.mid || d.idstr || d.id || mid) : mid;
+          }).catch(function () { return mid; });
+      }
+      return resolveMid(ref).then(function (mid) {
+        var images = [], seen = {}, scanned = 0, total = null, stoppedEarly = false;
+        function page(pageNo, maxPage) {
+          if (scanned >= 100 || pageNo > 12 || (maxPage && pageNo > maxPage)) {
+            return Promise.resolve();
+          }
+          return get(ctx, 'https://m.weibo.cn/api/comments/show?id=' +
+            encodeURIComponent(mid) + '&page=' + pageNo, headers).then(function (r) {
+            var j = tryParseJson(r.body);
+            if (!j || j.ok !== 1 || !j.data) {
+              if (pageNo === 1) {
+                throw blocked('微博评论接口未返回（访客验证/登录墙，HTTP ' + r.status + '）' + OVERSEAS);
+              }
+              stoppedEarly = true; // 匿名访客态翻几页就被墙，如实标注扫到的范围
+              return null;
+            }
+            var d = j.data;
+            if (total == null && d.total_number != null) total = parseCount(d.total_number);
+            var list = d.data || [];
+            list.forEach(function (c) {
+              if (scanned >= 100) return;
+              scanned++;
+              var pic = c.pic || {};
+              var u = httpsify((pic.large && pic.large.url) || pic.url || '');
+              if (u && !seen[u]) {
+                seen[u] = 1;
+                images.push({
+                  url: u,
+                  author: (c.user && c.user.screen_name) || '',
+                  text: stripHtml(c.text || '').slice(0, 80),
+                  likes: parseCount(c.like_counts || c.like_count)
+                });
+              }
+              // 楼中楼内嵌评论也扫一层
+              ((c.comments && c.comments.data) || []).forEach(function (sub) {
+                if (scanned >= 100) return;
+                scanned++;
+                var sp = sub.pic || {};
+                var su = httpsify((sp.large && sp.large.url) || sp.url || '');
+                if (!su || seen[su]) return;
+                seen[su] = 1;
+                images.push({
+                  url: su,
+                  author: (sub.user && sub.user.screen_name) || '',
+                  text: stripHtml(sub.text || '').slice(0, 80),
+                  likes: parseCount(sub.like_counts || sub.like_count)
+                });
+              });
+            });
+            if (!list.length) return null;
+            return sleepMs(350).then(function () { return page(pageNo + 1, d.max || maxPage); });
+          });
+        }
+        return page(1, 0).then(function () {
+          return probeCommentImages(ctx, images, { Referer: 'https://weibo.com/' });
+        }).then(function (got) {
+          var note = got.note;
+          if (stoppedEarly && total && scanned < total) {
+            note = (note ? note + '；' : '') + '微博公开接口只给了前 ' + scanned +
+              ' 条评论（共 ' + total + ' 条），更后面的要登录微博才看得到';
+          }
+          return {
+            platform: '微博', images: got.images, scanned: scanned, total: total,
+            headers: { Referer: 'https://weibo.com/' }, note: note
+          };
+        });
+      });
+    });
+  }
+
+  function commentImages(ctx, info) {
+    info = info || {};
+    if (info.platform === 'B站') return biliCommentImages(ctx, info);
+    if (info.platform === '微博') return weiboCommentImages(ctx, info);
+    return Promise.reject(new Error('这个平台暂时拿不到评论区图片'));
+  }
+
   var parsers = [douyin, kuaishou, xiaohongshu, bilibili, weibo, zhihu, netease, qqmusic];
+  parsers.commentImages = commentImages;
   parsers.helpers = {
     UA_MOBILE: UA_MOBILE, UA_DESKTOP: UA_DESKTOP,
     parseCount: parseCount, stripHtml: stripHtml, probe: probe

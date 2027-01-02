@@ -2,7 +2,7 @@
 // 应用版界面 1:1 搬运，接口形状保持一致，实现换成本地解析器 JS
 // （assets/js/parsers-*.js，挂 window.ShiDaiParsers）+ Android 桥 +
 // localStorage 持久化。影视相关接口（选集/聚合/自定义源）已按用户要求删除。
-import { httpViaBridge, registerHeaders } from "./bridge";
+import { douyinCommentImages, httpViaBridge, registerHeaders } from "./bridge";
 import { canonicalUrl, linkDedupeKey, workIdFromUrl } from "./lib";
 
 export type MediaFormat = {
@@ -47,6 +47,8 @@ export type ParseResult = {
   embedUrl: string;
   /** 平台作品稳定标识（如 douyin:123），历史去重用；旧数据可能没有。 */
   workId?: string;
+  /** 评论区图片定位：抖音 aweme_id / B站 aid / 微博 mid；旧数据可能没有。 */
+  commentRef?: string;
   seriesTitle: string;
   totalEpisodes: number;
   episodes: never[];
@@ -156,7 +158,7 @@ type OldResult = {
   videos?: Array<{ url: string; label?: string; quality?: string | number; size?: number; mime?: string }>;
   images?: string[];
   audio?: { url: string; title?: string; author?: string } | null;
-  sourceUrl?: string; note?: string; workId?: string;
+  sourceUrl?: string; note?: string; workId?: string; commentRef?: string;
 };
 /** 发布时间格式化成空间版样子：2027-01-01 09:40:00（手机本地时区）。
  * 本地解析器给的是 ISO（2027-01-01T01:40:00.000Z），不能原样上屏；
@@ -207,6 +209,8 @@ function convertOldResult(old: OldResult, url: string): ParseResult {
     recommend: old.stats?.recommends ?? null,
   };
   r.workId = old.workId || workIdFromUrl(r.sourceUrl) || workIdFromUrl(url) || undefined;
+  r.commentRef = old.commentRef ||
+    (r.workId?.startsWith("douyin:") ? r.workId.slice("douyin:".length) : undefined);
   r.kind = r.videoUrl ? "video" : r.images.length ? "images" : r.musicUrl ? "audio" : "unknown";
   r.ok = r.kind !== "unknown";
   r.note = old.note ?? "";
@@ -293,7 +297,86 @@ type LocalResult = OldResult & {
 type ParsersRoot = {
   parseUrl?: (url: string, ctx: unknown) => Promise<LocalResult>;
   core?: { parseUrl?: (url: string, ctx: unknown) => Promise<LocalResult> };
+  domestic?: {
+    commentImages?: (ctx: unknown, info: unknown) => Promise<CommentImagesRaw>;
+  };
 };
+
+export type CommentImage = { url: string; author: string; text: string; likes: number };
+export type CommentImagesResult = {
+  platform: string;
+  images: CommentImage[];
+  scanned: number;
+  total: number | null;
+  note: string;
+  error: string;
+  needLogin: boolean;
+};
+type CommentImagesRaw = {
+  platform?: string;
+  images?: CommentImage[];
+  scanned?: number;
+  total?: number | null;
+  headers?: Record<string, string>;
+  note?: string;
+  error?: string;
+  needLogin?: boolean;
+};
+
+/** 评论区图片：B站/微博走公开接口匿名扫热门评论；抖音走原生 WebView
+ * （用户自愿在应用内登录，登录态只存手机本地）。只在用户主动点时调用，
+ * 结果不进历史（直链会过期），详情页临时展示。 */
+export async function fetchCommentImages(result: ParseResult): Promise<CommentImagesResult> {
+  const base: CommentImagesResult = {
+    platform: result.platform, images: [], scanned: 0, total: null,
+    note: "", error: "", needLogin: false,
+  };
+  try {
+    let raw: CommentImagesRaw;
+    if (result.platform === "抖音") {
+      const awemeId = result.commentRef ||
+        (result.workId?.startsWith("douyin:") ? result.workId.slice(7) : "") ||
+        (result.sourceUrl.match(/\/(?:video|note)\/(\d{6,})/)?.[1] ?? "");
+      if (!awemeId) return { ...base, error: "没识别到抖音作品 ID，重新解析这条再试。" };
+      raw = (await douyinCommentImages(
+        awemeId, result.kind === "images" ? "note" : "video",
+      )) as CommentImagesRaw;
+      raw.headers = { Referer: "https://www.douyin.com/" };
+    } else if (result.platform === "B站" || result.platform === "微博") {
+      const fn = parsersRoot()?.domestic?.commentImages;
+      if (!fn) return { ...base, error: "解析器没加载上，重启应用再试。" };
+      const ctx = {
+        url: result.sourceUrl,
+        http: {
+          get: (u: string, h?: Record<string, string>) => httpViaBridge("get", u, h),
+          head: (u: string, h?: Record<string, string>) => httpViaBridge("head", u, h),
+        },
+        log: () => undefined,
+        signal: { cancelled: false },
+      };
+      raw = await fn(ctx, {
+        platform: result.platform,
+        commentRef: result.commentRef ?? "",
+        sourceUrl: result.sourceUrl,
+      });
+    } else {
+      return { ...base, error: "这个平台暂时拿不到评论区图片（快手/小红书评论要登录态且接口不给图片）。" };
+    }
+    const images = (raw.images ?? []).filter((im) => im && im.url);
+    images.forEach((im) => registerHeaders(im.url, raw.headers));
+    return {
+      platform: raw.platform || result.platform,
+      images,
+      scanned: raw.scanned ?? 0,
+      total: raw.total != null && raw.total >= 0 ? raw.total : null,
+      note: raw.note ?? "",
+      error: raw.error ?? "",
+      needLogin: !!raw.needLogin,
+    };
+  } catch (e) {
+    return { ...base, error: e instanceof Error ? e.message : String(e) };
+  }
+}
 function parsersRoot(): ParsersRoot | null {
   return (window as unknown as { ShiDaiParsers?: ParsersRoot }).ShiDaiParsers ?? null;
 }
